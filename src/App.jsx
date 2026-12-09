@@ -533,6 +533,7 @@ export default function App() {
   const [cameraActive, setCameraActive] = useState(false);
   const [teacherForm, setTeacherForm] = useState({ program: "juniors", name: "", levels: [], monthlyRate: "" });
   const [editingTeacherId, setEditingTeacherId] = useState(null);
+  const teacherFormRef = useRef(null);
   const [teacherMsg, setTeacherMsg] = useState("");
   const [lookupQuery, setLookupQuery] = useState("");
   const [lookupProgramFilter, setLookupProgramFilter] = useState("");
@@ -1178,6 +1179,12 @@ export default function App() {
     if (!teacherForm.name.trim()) { setTeacherMsg("Name required."); return; }
     if (programUsesTeacherLevels(teacherForm.program) && !teacherForm.levels.length) { setTeacherMsg("Assign at least one level."); return; }
     if (teacherForm.program !== "juniors" && !teacherForm.monthlyRate) { setTeacherMsg(isFixedAdultPriceProgram(teacherForm.program) ? "Fixed fee required." : "Monthly rate required."); return; }
+    if (editingTeacherId && programUsesTeacherLevels(teacherForm.program)) {
+      const before = (teacherForm.program === "juniors" ? juniorTeachers : (adultTeachers[teacherForm.program] || [])).find(x => x.id === editingTeacherId);
+      const dropped = ((before && before.levels) || []).filter(li => !teacherForm.levels.includes(li));
+      const stuck = dropped.filter(li => comboEnrollments(editingTeacherId, semesterFormOpen, teacherForm.program, li).length > 0);
+      if (stuck.length) { setTeacherMsg("This teacher still has students in a level you removed. Use 'Retire level' to move them first."); return; }
+    }
     setSaving(true);
     const t = { id: editingTeacherId || uid(), name: teacherForm.name, levels: teacherForm.levels, monthlyRate: parseFloat(teacherForm.monthlyRate) || 0, semesterId: semesterFormOpen };
     try {
@@ -1209,33 +1216,44 @@ export default function App() {
       return true;
     });
   }
-  function openTransfer(teacher, program) {
+  function openTransfer(teacher, program, presetLevel) {
     const sem = semesters.find(x => x.id === semesterFormOpen); if (!sem) return;
-    const lvls = programUsesTeacherLevels(program) ? [...(teacher.levels || [])].sort((a, b) => a - b) : [];
-    setTransferModal({ semesterId: sem.id, program, teacherId: teacher.id, level: lvls.length ? String(lvls[0]) : "", toTeacherId: "", date: today(), reason: "" });
+    const usesLv = programUsesTeacherLevels(program);
+    setTransferModal({ semesterId: sem.id, program, teacherId: teacher.id, levels: usesLv ? (presetLevel === undefined ? [] : [String(presetLevel)]) : [""], toBy: {}, date: today(), reason: "" });
   }
-  function transferReceivers(m) {
+  function transferReceivers(m, level) {
     const list = m.program === "juniors" ? juniorTeachers : (adultTeachers[m.program] || []);
-    return list.filter(t => t.semesterId === m.semesterId && t.id !== m.teacherId && (!programUsesTeacherLevels(m.program) || (m.level !== "" && (t.levels || []).includes(Number(m.level)))) && !isComboSunset(t.id, m.semesterId, m.level));
+    return list.filter(t => t.semesterId === m.semesterId && t.id !== m.teacherId && (!programUsesTeacherLevels(m.program) || (level !== "" && (t.levels || []).includes(Number(level)))) && !isComboSunset(t.id, m.semesterId, level));
   }
+  function transferLevelLabel(program, level) { return level === "" ? "" : (program === "juniors" ? JUNIOR_LEVELS[Number(level)] : (adultLevels[program] && adultLevels[program][Number(level)]) || `Level ${Number(level) + 1}`); }
   async function submitTransfer() {
     const m = transferModal; if (!m) return;
-    const from = (m.program === "juniors" ? juniorTeachers : (adultTeachers[m.program] || [])).find(t => t.id === m.teacherId);
-    const to = transferReceivers(m).find(t => t.id === m.toTeacherId);
-    if (!from || !to) { alert("Choose the teacher who will receive the students."); return; }
+    const list = m.program === "juniors" ? juniorTeachers : (adultTeachers[m.program] || []);
+    const from = list.find(t => t.id === m.teacherId);
+    if (!from || !m.levels.length) { alert("Choose at least one level to retire."); return; }
     const sem = semesters.find(x => x.id === m.semesterId);
     if (!m.date || m.date > today() || (sem && sem.start_date && m.date < sem.start_date)) { alert("The effective date must be between the semester start and today."); return; }
-    const group = comboEnrollments(m.teacherId, m.semesterId, m.program, m.level);
-    const lvlLabel = m.level === "" ? "" : (m.program === "juniors" ? JUNIOR_LEVELS[Number(m.level)] : adultLevels[m.program][Number(m.level)]);
-    if (!window.confirm(`Move ${group.length} student${group.length === 1 ? "" : "s"} from ${from.name}${lvlLabel ? " (" + lvlLabel + ")" : ""} to ${to.name}, and retire this teacher${lvlLabel ? " and level" : ""} combination for new enrollments?`)) return;
+    const plan = m.levels.map(lv => ({ level: lv, to: transferReceivers(m, lv).find(t => t.id === m.toBy[lv]), group: comboEnrollments(m.teacherId, m.semesterId, m.program, lv) }));
+    if (plan.some(p => !p.to)) { alert("Choose a receiving teacher for each level being retired."); return; }
+    const total = plan.reduce((n, p) => n + p.group.length, 0);
+    const summary = plan.map(p => `• ${transferLevelLabel(m.program, p.level) || "All students"}: ${p.group.length} student${p.group.length === 1 ? "" : "s"} → ${p.to.name}`).join("\n");
+    if (!window.confirm(`Retire ${from.name} for the following and move ${total} student${total === 1 ? "" : "s"}?\n\n${summary}`)) return;
     setSaving(true);
+    let movedTotal = 0; const done = [];
     try {
-      const { data, error } = await supabase.rpc("transfer_teacher_students", { p_semester_id: m.semesterId, p_from_teacher: m.teacherId, p_to_teacher: m.toTeacherId, p_level: m.level === "" ? "" : String(m.level), p_enrollment_ids: group.map(e => e.id), p_effective: m.date, p_reason: (m.reason || "").trim() || null });
-      if (error) throw error;
+      for (const p of plan) {
+        const { data, error } = await supabase.rpc("transfer_teacher_students", { p_semester_id: m.semesterId, p_from_teacher: m.teacherId, p_to_teacher: p.to.id, p_level: p.level === "" ? "" : String(p.level), p_enrollment_ids: p.group.map(e => e.id), p_effective: m.date, p_reason: (m.reason || "").trim() || null });
+        if (error) throw error;
+        movedTotal += Number(data) || 0; done.push(p.level);
+      }
       await Promise.all([reloadEnrollments(), reloadStudentList(), reloadSchedule()]);
       setTransferModal(null);
-      alert(`${data} student${data === 1 ? "" : "s"} moved to ${to.name}.`);
-    } catch (err) { alert("Couldn't complete the transfer: " + (err.message || JSON.stringify(err))); }
+      alert(`${movedTotal} student${movedTotal === 1 ? "" : "s"} moved.`);
+    } catch (err) {
+      await Promise.all([reloadEnrollments(), reloadStudentList(), reloadSchedule()]);
+      setTransferModal(p => p ? { ...p, levels: p.levels.filter(l => !done.includes(l)) } : p);
+      alert((done.length ? `Completed: ${done.map(l => transferLevelLabel(m.program, l)).join(", ")}. ` : "") + "Couldn't complete the transfer: " + (err.message || JSON.stringify(err)));
+    }
     setSaving(false);
   }
   async function reinstateCombo(id) {
@@ -2205,20 +2223,41 @@ export default function App() {
                   </div>
                   {!teacherLists[teacherForm.program].length ? <div style={{ color: "#ccc", fontSize: 13, marginBottom: 10 }}>No teachers yet.</div> : (
                     <table className="tbl" style={{ marginBottom: 10 }}>
-                      <thead><tr><th>Name</th><th>{teacherForm.program === "juniors" ? "Levels" : teacherForm.program === "sisters" ? "Levels / Fee" : "Fee"}</th><th>Students</th>{!isRetired && <th></th>}</tr></thead>
-                      <tbody>
-                        {teacherLists[teacherForm.program].map(t => {
-                          const cnt = enrollments.filter(e => e.teacherId === t.id && e.active).length;
-                          return (
-                            <tr key={t.id}>
-                              <td style={{ fontWeight: 600 }}>{t.name}</td>
-                              <td>{teacherForm.program === "juniors" ? <div style={{ display: "flex", gap: 3 }}>{(t.levels || []).sort((a, b) => a - b).map(li => <span key={li} className="bgg" style={{ fontSize: 10 }}>{JUNIOR_LEVELS[li]}</span>)}</div> : teacherForm.program === "sisters" ? <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>{(t.levels || []).sort((a, b) => a - b).map(li => <span key={li} className="bgg" style={{ fontSize: 10 }}>{adultLevels.sisters[li] || `Level ${li + 1}`}</span>)}<span className="bgry">{getAdultTeacherRateLabel(teacherForm.program, t.monthlyRate)}</span></div> : <span className="bgry">{getAdultTeacherRateLabel(teacherForm.program, t.monthlyRate)}</span>}</td>
+                      <thead><tr><th>Teacher / Level</th><th>{teacherForm.program === "sisters" ? "Fee / Status" : teacherForm.program === "juniors" ? "Status" : "Fee"}</th><th>Students</th>{!isRetired && <th></th>}</tr></thead>
+                      {teacherLists[teacherForm.program].map(t => {
+                        const pk = teacherForm.program;
+                        const usesLv = programUsesTeacherLevels(pk);
+                        const lvs = usesLv ? [...(t.levels || [])].sort((a, b) => a - b) : [];
+                        const cnt = enrollments.filter(e => e.teacherId === t.id && e.semesterId === semesterFormOpen && e.active).length;
+                        const lvlName = i => (pk === "juniors" ? JUNIOR_LEVELS[i] : (adultLevels[pk] && adultLevels[pk][i])) || `Level ${i + 1}`;
+                        const sunsetFor = li => teacherSunsets.find(x => x.teacher_id === t.id && x.semester_id === semesterFormOpen && (x.level === "" || x.level === String(li)));
+                        const activeLvls = lvs.filter(li => !sunsetFor(li)).length;
+                        return (
+                          <tbody key={t.id}>
+                            <tr style={{ background: "#fbfaf6" }}>
+                              <td style={{ fontWeight: 700 }}>{t.name}{usesLv && <span style={{ fontWeight: 500, fontSize: 11, color: "#999", marginLeft: 6 }}>{`${activeLvls} of ${lvs.length} level${lvs.length === 1 ? "" : "s"} active`}</span>}</td>
+                              <td>{pk === "juniors" ? "" : <span className="bgry">{getAdultTeacherRateLabel(pk, t.monthlyRate)}</span>}</td>
                               <td><span className="bgry">{cnt}</span></td>
-                              {!isRetired && <td><div style={{ display: "flex", gap: 4 }}><button className="btn bg bxs" onClick={() => { setTeacherForm(p => ({ ...p, name: t.name, levels: t.levels || [], monthlyRate: t.monthlyRate || "" })); setEditingTeacherId(t.id); }}>Edit</button><button className="btn bo bxs" title="Retire this teacher/level and move the students to another teacher" onClick={() => openTransfer(t, teacherForm.program)}>Rotate</button><button className="btn bd bxs" onClick={() => deleteTeacher(teacherForm.program, t.id)}>X</button></div></td>}
+                              {!isRetired && <td><div style={{ display: "flex", gap: 4 }}><button className="btn bg bxs" onClick={() => { setTeacherForm(p => ({ ...p, name: t.name, levels: t.levels || [], monthlyRate: t.monthlyRate || "" })); setEditingTeacherId(t.id); setTeacherMsg(""); setTimeout(() => { if (teacherFormRef.current) teacherFormRef.current.scrollIntoView({ behavior: "smooth", block: "center" }); }, 60); }}>Edit</button>{!usesLv && <button className="btn bo bxs" title="Retire this teacher and move the students to another teacher" onClick={() => openTransfer(t, pk)}>Rotate</button>}<button className="btn bd bxs" onClick={() => deleteTeacher(pk, t.id)}>X</button></div></td>}
                             </tr>
-                          );
-                        })}
-                      </tbody>
+                            {lvs.map(li => {
+                              const sn = sunsetFor(li);
+                              const lc = enrollments.filter(e => e.teacherId === t.id && e.semesterId === semesterFormOpen && e.active && (pk === "juniors" ? parseInt(e.level) === li : getAdultLevelIndex("sisters", e.levelName || e.level) === li)).length;
+                              return (
+                                <tr key={li}>
+                                  <td style={{ paddingLeft: 24 }}><span className="bgg" style={{ fontSize: 10, opacity: sn ? 0.5 : 1 }}>{lvlName(li)}</span></td>
+                                  <td style={{ fontSize: 12, color: sn ? "#c0392b" : "#2e7d32" }}>{sn ? `Retired ${fmtDate(sn.effective_date)}` : "Active"}</td>
+                                  <td><span className="bgry">{lc}</span></td>
+                                  {!isRetired && <td>{sn ? <button className="btn bg bxs" onClick={() => reinstateCombo(sn.id)}>Reinstate</button> : <button className="btn bo bxs" title="Retire this level for the teacher and move its students to another teacher" onClick={() => openTransfer(t, pk, li)}>Retire level</button>}</td>}
+                                </tr>
+                              );
+                            })}
+                            {!usesLv && sunsetFor("") && (
+                              <tr><td style={{ paddingLeft: 24, fontSize: 12, color: "#c0392b" }} colSpan={isRetired ? 3 : 3}>{`Retired ${fmtDate(sunsetFor("").effective_date)}`}</td>{!isRetired && <td><button className="btn bg bxs" onClick={() => reinstateCombo(sunsetFor("").id)}>Reinstate</button></td>}</tr>
+                            )}
+                          </tbody>
+                        );
+                      })}
                     </table>
                   )}
                   {(() => {
@@ -2233,8 +2272,8 @@ export default function App() {
                     );
                   })()}
                   {!isRetired && (
-                    <div style={{ background: "#f8f6f1", borderRadius: 10, padding: 12 }}>
-                      <div style={{ fontWeight: 700, fontSize: 12, marginBottom: 8 }}>{editingTeacherId ? "Edit Teacher" : "Add Teacher"}</div>
+                    <div ref={teacherFormRef} style={{ background: editingTeacherId ? "#fff8e6" : "#f8f6f1", border: editingTeacherId ? "1.5px solid #e0a800" : "1.5px solid transparent", borderRadius: 10, padding: 12 }}>
+                      <div style={{ fontWeight: 700, fontSize: 12, marginBottom: 8 }}>{editingTeacherId ? `Editing ${teacherForm.name || "teacher"}` : "Add Teacher"}</div>
                       <div className="fg" style={{ marginBottom: 10 }}><label>Full Name *</label><input value={teacherForm.name} onChange={e => setTeacherForm(p => ({ ...p, name: e.target.value }))} placeholder="e.g. Ust. Abdullah" /></div>
                       {programUsesTeacherLevels(teacherForm.program) && <div style={{ marginBottom: 10 }}><div style={{ fontSize: 11, fontWeight: 700, color: "#888", textTransform: "uppercase", marginBottom: 7 }}>Assign Levels *</div><div style={{ display: "flex", gap: 7 }}>{(teacherForm.program === "juniors" ? JUNIOR_LEVELS : adultLevels.sisters).map((l, i) => <div key={i} className={`lchip${teacherForm.levels.includes(i) ? " on" : ""}`} onClick={() => setTeacherForm(p => ({ ...p, levels: p.levels.includes(i) ? p.levels.filter(x => x !== i) : [...p.levels, i] }))} title={l}>{i + 1}</div>)}</div></div>}
                       {teacherForm.program !== "juniors" && <div className="fg" style={{ marginBottom: 10 }}><label>{isFixedAdultPriceProgram(teacherForm.program) ? "Fixed Fee ($) *" : "Monthly Rate ($) *"}</label><input type="number" value={teacherForm.monthlyRate} onChange={e => setTeacherForm(p => ({ ...p, monthlyRate: e.target.value }))} placeholder={isFixedAdultPriceProgram(teacherForm.program) ? "e.g. 250" : "e.g. 50 or 100"} /></div>}
@@ -2352,32 +2391,50 @@ export default function App() {
         const list = m.program === "juniors" ? juniorTeachers : (adultTeachers[m.program] || []);
         const from = list.find(t => t.id === m.teacherId); if (!from) return null;
         const sem = semesters.find(x => x.id === m.semesterId);
-        const lvls = programUsesTeacherLevels(m.program) ? [...(from.levels || [])].sort((a, b) => a - b) : [];
-        const labelOf = i => (m.program === "juniors" ? JUNIOR_LEVELS[i] : adultLevels[m.program][i]);
-        const group = comboEnrollments(m.teacherId, m.semesterId, m.program, m.level);
-        const receivers = transferReceivers(m);
+        const usesLv = programUsesTeacherLevels(m.program);
+        const allLvls = usesLv ? [...(from.levels || [])].sort((a, b) => a - b) : [];
+        const openLvls = allLvls.filter(i => !isComboSunset(from.id, m.semesterId, i));
+        const toggleLv = lv => setTransferModal(p => ({ ...p, levels: p.levels.includes(lv) ? p.levels.filter(x => x !== lv) : [...p.levels, lv] }));
+        const keepOnly = keep => setTransferModal(p => ({ ...p, levels: openLvls.map(String).filter(x => x !== String(keep)) }));
+        const rowsToShow = usesLv ? openLvls.map(String) : [""];
+        const totalMoving = m.levels.reduce((n, lv) => n + comboEnrollments(m.teacherId, m.semesterId, m.program, lv).length, 0);
+        const ready = m.levels.length > 0 && m.levels.every(lv => m.toBy[lv] && transferReceivers(m, lv).some(t => t.id === m.toBy[lv]));
         return (
           <div className="mbg" onClick={() => setTransferModal(null)} style={{ zIndex: 520 }}>
-            <div className="modal fade" onClick={e => e.stopPropagation()} style={{ maxWidth: 520 }}>
-              <h2 style={{ fontSize: 18, fontWeight: 700, marginBottom: 4 }}>Rotate teacher</h2>
-              <div style={{ fontSize: 12, color: "#888", marginBottom: 14 }}>{`${PROGRAMS[m.program]} · ${sem ? sem.label : ""}. Retires this teacher${lvls.length ? " and level" : ""} for new enrollments and moves their students mid-semester.`}</div>
-              <div className="fg" style={{ marginBottom: 12 }}><label>Teacher</label><input value={from.name} disabled /></div>
-              {lvls.length > 0 && <div className="fg" style={{ marginBottom: 12 }}><label>Level to retire</label><select value={m.level} onChange={e => setTransferModal(p => ({ ...p, level: e.target.value, toTeacherId: "" }))}>{lvls.map(i => <option key={i} value={i}>{`${labelOf(i)} (${comboEnrollments(m.teacherId, m.semesterId, m.program, i).length} students)`}</option>)}</select></div>}
-              <div className="fg" style={{ marginBottom: 12 }}><label>Receiving teacher *</label>
-                {receivers.length === 0 ? <div style={{ fontSize: 12, color: "var(--red)" }}>No other teacher is set up for this level in this semester. Add one in the Teachers list first.</div> : (
-                  <select value={m.toTeacherId} onChange={e => setTransferModal(p => ({ ...p, toTeacherId: e.target.value }))}><option value="">Select teacher...</option>{receivers.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</select>)}
+            <div className="modal fade" onClick={e => e.stopPropagation()} style={{ maxWidth: 560, maxHeight: "92vh", overflowY: "auto" }}>
+              <h2 style={{ fontSize: 18, fontWeight: 700, marginBottom: 4 }}>{usesLv ? "Retire levels" : "Rotate teacher"}</h2>
+              <div style={{ fontSize: 12, color: "#888", marginBottom: 14 }}>{`${PROGRAMS[m.program]} · ${sem ? sem.label : ""} · ${from.name}. Retired levels can't take new enrollments, and their students move to the teacher you choose.`}</div>
+              {usesLv && openLvls.length === 0 && <div style={{ fontSize: 13, color: "var(--red)", marginBottom: 12 }}>All of this teacher's levels are already retired. Reinstate one from the Teachers list first.</div>}
+              {usesLv && openLvls.length > 1 && (
+                <div className="fg" style={{ marginBottom: 12 }}><label>Quick action: keep only one level</label>
+                  <select value="" onChange={e => { if (e.target.value !== "") keepOnly(e.target.value); }}><option value="">Choose the level to keep...</option>{openLvls.map(i => <option key={i} value={i}>{`Keep ${transferLevelLabel(m.program, i)} only`}</option>)}</select>
+                </div>
+              )}
+              <div style={{ marginBottom: 12 }}>
+                {usesLv && <div style={{ fontSize: 11, fontWeight: 700, color: "#888", textTransform: "uppercase", marginBottom: 6 }}>Levels to retire</div>}
+                {rowsToShow.map(lv => {
+                  const on = m.levels.includes(lv);
+                  const n = comboEnrollments(m.teacherId, m.semesterId, m.program, lv).length;
+                  const recv = transferReceivers(m, lv);
+                  return (
+                    <div key={lv === "" ? "all" : lv} style={{ border: "1px solid " + (on ? "var(--g)" : "#e8e4d8"), borderRadius: 10, padding: "8px 10px", marginBottom: 8, background: on ? "#f6faf6" : "#fff" }}>
+                      {usesLv ? (
+                        <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: 13, fontWeight: 600 }}><input type="checkbox" checked={on} onChange={() => toggleLv(lv)} />{`${transferLevelLabel(m.program, lv)} · ${n} student${n === 1 ? "" : "s"}`}</label>
+                      ) : <div style={{ fontSize: 13, fontWeight: 600 }}>{`${n} student${n === 1 ? "" : "s"}`}</div>}
+                      {on && (recv.length === 0
+                        ? <div style={{ fontSize: 12, color: "var(--red)", marginTop: 6 }}>No other teacher is set up for this level in this semester. Add one (or add this level to another teacher) first.</div>
+                        : <select style={{ marginTop: 6, width: "100%" }} value={m.toBy[lv] || ""} onChange={e => setTransferModal(p => ({ ...p, toBy: { ...p.toBy, [lv]: e.target.value } }))}><option value="">Move students to...</option>{recv.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</select>)}
+                    </div>
+                  );
+                })}
               </div>
               <div className="r2" style={{ marginBottom: 12 }}>
                 <div className="fg"><label>Effective date</label><input type="date" min={sem ? sem.start_date : undefined} max={today()} value={m.date} onChange={e => setTransferModal(p => ({ ...p, date: e.target.value }))} /></div>
                 <div className="fg"><label>Reason (optional)</label><input value={m.reason} onChange={e => setTransferModal(p => ({ ...p, reason: e.target.value }))} placeholder="e.g. Scheduled rotation" /></div>
               </div>
-              <div style={{ background: "#f8f6f1", borderRadius: 10, padding: 10, marginBottom: 12 }}>
-                <div style={{ fontWeight: 700, fontSize: 12, marginBottom: 4 }}>{`${group.length} student${group.length === 1 ? "" : "s"} will move`}</div>
-                <div style={{ fontSize: 12, color: "#666", maxHeight: 120, overflowY: "auto" }}>{group.length ? group.map(e => { const pe = personById.get(e.personId); return pe ? `${pe.firstName} ${pe.lastName}` : "-"; }).sort((a, b) => a.localeCompare(b)).join(", ") : "No students in this group."}</div>
-              </div>
-              <div style={{ fontSize: 11, color: "#999", marginBottom: 14 }}>Students keep their current price. The change is logged on each student and shown in their summary.</div>
+              <div style={{ fontSize: 11, color: "#999", marginBottom: 14 }}>Students keep their current price. The change is logged on each student and shown in their summary. A teacher can keep several levels, so to run a split class or cover for someone, just add the level to the second teacher's list.</div>
               <div style={{ display: "flex", gap: 8 }}>
-                <button className="btn bp" onClick={submitTransfer} disabled={saving || !m.toTeacherId}>{saving ? "Moving..." : `Move ${group.length} student${group.length === 1 ? "" : "s"}`}</button>
+                <button className="btn bp" onClick={submitTransfer} disabled={saving || !ready}>{saving ? "Moving..." : `Move ${totalMoving} student${totalMoving === 1 ? "" : "s"}`}</button>
                 <button className="btn bg" onClick={() => setTransferModal(null)}>Cancel</button>
               </div>
             </div>
