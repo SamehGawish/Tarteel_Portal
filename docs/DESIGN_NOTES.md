@@ -125,3 +125,23 @@ Everything else is a report or a rule built on those five tables.
 7. Payroll, Stripe and languages in parallel when needed.
 
 Rule of thumb: do not build a report or a points rule before the data it depends on has been collected for at least one full semester.
+
+---
+
+## 6. Teacher rotation (built 2026-12-08)
+
+Teachers rotate: after a period, students must move to a different teacher, possibly mid-semester.
+
+- **Where:** Settings, Semester Management, the semester's Teachers list, **Rotate** button per teacher. Not available once the semester has ended.
+- **Unit:** a teacher and level combination (Juniors and Sisters). Brothers have no levels, so the unit is the teacher.
+- **What it does, atomically (`transfer_teacher_students` in the database):**
+  1. Moves every active enrollment of that teacher and level in that semester to the receiving teacher.
+  2. Writes one history row per student (`enrollment_teacher_history`: from, to, effective date, reason, who).
+  3. Retires the combination (`teacher_sunsets`) so it can no longer be chosen for new enrollments or semester moves.
+- **Undo:** a retired combination can be reinstated. Students already moved stay where they are; they are not moved back automatically.
+- **Prices do not change.** A rotation is the school's decision, so a family keeps the price it signed up for even if the new teacher has a different fee. A "re-price to the new teacher's fee" option was deliberately not built.
+- **Effective date** can be backdated to the semester start but not in the future (a future rotation would need a scheduler). The student's current teacher changes immediately.
+- **The receiving teacher** must be in the same program and semester, and must be assigned that level.
+
+### For later (attendance and payroll)
+Rotation history records the date a student changed teacher, but attendance and payroll need to know who actually taught each class day. When sessions are stored, record the teacher on the session itself, so a mid-semester rotation never rewrites earlier attendance or pay.

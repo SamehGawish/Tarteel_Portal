@@ -563,6 +563,9 @@ export default function App() {
   const [summaryPayments, setSummaryPayments] = useState([]);
   const [moveForm, setMoveForm] = useState(null);
   const [hoverCard, setHoverCard] = useState(null);
+  const [teacherSunsets, setTeacherSunsets] = useState([]);
+  const [transferModal, setTransferModal] = useState(null);
+  const [summaryTeacherHistory, setSummaryTeacherHistory] = useState([]);
   const [halaqas, setHalaqas] = useState([]);
   const [halaqaExceptions, setHalaqaExceptions] = useState([]);
   const [scheduleProgram, setScheduleProgram] = useState("juniors");
@@ -663,6 +666,7 @@ export default function App() {
     if (!summaryEnrollmentId) { setSummaryPayments([]); return; }
     let cancelled = false;
     supabase.from("payments").select("*").eq("enrollment_id", summaryEnrollmentId).order("payment_date", { ascending: false }).then(({ data }) => { if (!cancelled) setSummaryPayments(data || []); });
+    supabase.from("enrollment_teacher_history").select("*").eq("enrollment_id", summaryEnrollmentId).order("effective_date", { ascending: false }).then(({ data }) => { if (!cancelled) setSummaryTeacherHistory(data || []); });
     return () => { cancelled = true; };
   }, [summaryEnrollmentId]);
 
@@ -721,10 +725,10 @@ export default function App() {
   const currentAdultTeachers = (adultTeachers[form.program] || []).filter(t => t.semesterId === currentSemesterIdForTeachers);
   const selectedAdultLevelIndex = getAdultLevelIndex(form.program, form.levelName || form.level);
   const eligibleTeachers = isJunior
-    ? (form.level !== "" ? juniorTeachers.filter(t => t.levels.includes(parseInt(form.level)) && t.semesterId === currentSemesterIdForTeachers) : [])
+    ? (form.level !== "" ? juniorTeachers.filter(t => t.levels.includes(parseInt(form.level)) && t.semesterId === currentSemesterIdForTeachers && !isComboSunset(t.id, currentSemesterIdForTeachers, parseInt(form.level))) : [])
     : form.program === "sisters"
-      ? (selectedAdultLevelIndex >= 0 ? currentAdultTeachers.filter(t => (t.levels || []).includes(selectedAdultLevelIndex)) : [])
-      : currentAdultTeachers;
+      ? (selectedAdultLevelIndex >= 0 ? currentAdultTeachers.filter(t => (t.levels || []).includes(selectedAdultLevelIndex) && !isComboSunset(t.id, currentSemesterIdForTeachers, selectedAdultLevelIndex)) : [])
+      : currentAdultTeachers.filter(t => !isComboSunset(t.id, currentSemesterIdForTeachers, ""));
 
   // Auto-fill age from DOB when DOB is entered
   function handleDobChange(dob) {
@@ -1192,10 +1196,59 @@ export default function App() {
     setSaving(false);
   }
 
+  function isComboSunset(teacherId, semesterId, level) {
+    const lv = level === null || level === undefined || level === "" || Number.isNaN(level) ? "" : String(level);
+    return teacherSunsets.some(x => x.teacher_id === teacherId && x.semester_id === semesterId && (x.level === "" || x.level === lv));
+  }
+  function comboEnrollments(teacherId, semesterId, program, level) {
+    return enrollments.filter(e => {
+      if (e.teacherId !== teacherId || e.semesterId !== semesterId || !e.active) return false;
+      if (level === "" || level === null || level === undefined) return true;
+      if (program === "juniors") return parseInt(e.level) === Number(level);
+      if (program === "sisters") return getAdultLevelIndex("sisters", e.levelName || e.level) === Number(level);
+      return true;
+    });
+  }
+  function openTransfer(teacher, program) {
+    const sem = semesters.find(x => x.id === semesterFormOpen); if (!sem) return;
+    const lvls = programUsesTeacherLevels(program) ? [...(teacher.levels || [])].sort((a, b) => a - b) : [];
+    setTransferModal({ semesterId: sem.id, program, teacherId: teacher.id, level: lvls.length ? String(lvls[0]) : "", toTeacherId: "", date: today(), reason: "" });
+  }
+  function transferReceivers(m) {
+    const list = m.program === "juniors" ? juniorTeachers : (adultTeachers[m.program] || []);
+    return list.filter(t => t.semesterId === m.semesterId && t.id !== m.teacherId && (!programUsesTeacherLevels(m.program) || (m.level !== "" && (t.levels || []).includes(Number(m.level)))) && !isComboSunset(t.id, m.semesterId, m.level));
+  }
+  async function submitTransfer() {
+    const m = transferModal; if (!m) return;
+    const from = (m.program === "juniors" ? juniorTeachers : (adultTeachers[m.program] || [])).find(t => t.id === m.teacherId);
+    const to = transferReceivers(m).find(t => t.id === m.toTeacherId);
+    if (!from || !to) { alert("Choose the teacher who will receive the students."); return; }
+    const sem = semesters.find(x => x.id === m.semesterId);
+    if (!m.date || m.date > today() || (sem && sem.start_date && m.date < sem.start_date)) { alert("The effective date must be between the semester start and today."); return; }
+    const group = comboEnrollments(m.teacherId, m.semesterId, m.program, m.level);
+    const lvlLabel = m.level === "" ? "" : (m.program === "juniors" ? JUNIOR_LEVELS[Number(m.level)] : adultLevels[m.program][Number(m.level)]);
+    if (!window.confirm(`Move ${group.length} student${group.length === 1 ? "" : "s"} from ${from.name}${lvlLabel ? " (" + lvlLabel + ")" : ""} to ${to.name}, and retire this teacher${lvlLabel ? " and level" : ""} combination for new enrollments?`)) return;
+    setSaving(true);
+    try {
+      const { data, error } = await supabase.rpc("transfer_teacher_students", { p_semester_id: m.semesterId, p_from_teacher: m.teacherId, p_to_teacher: m.toTeacherId, p_level: m.level === "" ? "" : String(m.level), p_enrollment_ids: group.map(e => e.id), p_effective: m.date, p_reason: (m.reason || "").trim() || null });
+      if (error) throw error;
+      await Promise.all([reloadEnrollments(), reloadStudentList(), reloadSchedule()]);
+      setTransferModal(null);
+      alert(`${data} student${data === 1 ? "" : "s"} moved to ${to.name}.`);
+    } catch (err) { alert("Couldn't complete the transfer: " + (err.message || JSON.stringify(err))); }
+    setSaving(false);
+  }
+  async function reinstateCombo(id) {
+    if (!window.confirm("Reinstate this teacher and level for new enrollments? Students already moved stay with their new teacher.")) return;
+    const { error } = await supabase.from("teacher_sunsets").delete().eq("id", id);
+    if (error) { alert("Couldn't reinstate: " + error.message); return; }
+    await reloadSchedule();
+  }
   async function reloadSchedule() {
-    const [{ data: h, error: he }, { data: x, error: xe }] = await Promise.all([supabase.from("halaqas").select("*").order("created_at", { ascending: true }), supabase.from("halaqa_exceptions").select("*").order("start_date", { ascending: true })]);
+    const [{ data: h, error: he }, { data: x, error: xe }, { data: sn, error: se }] = await Promise.all([supabase.from("halaqas").select("*").order("created_at", { ascending: true }), supabase.from("halaqa_exceptions").select("*").order("start_date", { ascending: true }), supabase.from("teacher_sunsets").select("*").order("created_at", { ascending: true })]);
     if (!he) setHalaqas(h || []);
     if (!xe) setHalaqaExceptions(x || []);
+    if (!se) setTeacherSunsets(sn || []);
   }
   function openHalaqaForm(h) {
     setHalaqaForm(h
@@ -1360,8 +1413,8 @@ export default function App() {
   function getMoveTargets(enr) { return semesters.filter(sm => !enrollments.some(x => x.personId === enr.personId && x.semesterId === sm.id)); }
   function getMoveTeachers(enr, semId) {
     if (!semId) return [];
-    if (enr.program === "juniors") return juniorTeachers.filter(t => t.semesterId === semId && t.levels.includes(parseInt(enr.level)));
-    return (adultTeachers[enr.program] || []).filter(t => t.semesterId === semId);
+    if (enr.program === "juniors") return juniorTeachers.filter(t => t.semesterId === semId && t.levels.includes(parseInt(enr.level)) && !isComboSunset(t.id, semId, parseInt(enr.level)));
+    return (adultTeachers[enr.program] || []).filter(t => t.semesterId === semId && !isComboSunset(t.id, semId, enr.program === "sisters" ? getAdultLevelIndex("sisters", enr.levelName || enr.level) : ""));
   }
   function computeMove(enr, mf) {
     const sm = semesters.find(x => x.id === mf.semesterId); if (!sm) return null;
@@ -2161,13 +2214,24 @@ export default function App() {
                               <td style={{ fontWeight: 600 }}>{t.name}</td>
                               <td>{teacherForm.program === "juniors" ? <div style={{ display: "flex", gap: 3 }}>{(t.levels || []).sort((a, b) => a - b).map(li => <span key={li} className="bgg" style={{ fontSize: 10 }}>{JUNIOR_LEVELS[li]}</span>)}</div> : teacherForm.program === "sisters" ? <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>{(t.levels || []).sort((a, b) => a - b).map(li => <span key={li} className="bgg" style={{ fontSize: 10 }}>{adultLevels.sisters[li] || `Level ${li + 1}`}</span>)}<span className="bgry">{getAdultTeacherRateLabel(teacherForm.program, t.monthlyRate)}</span></div> : <span className="bgry">{getAdultTeacherRateLabel(teacherForm.program, t.monthlyRate)}</span>}</td>
                               <td><span className="bgry">{cnt}</span></td>
-                              {!isRetired && <td><div style={{ display: "flex", gap: 4 }}><button className="btn bg bxs" onClick={() => { setTeacherForm(p => ({ ...p, name: t.name, levels: t.levels || [], monthlyRate: t.monthlyRate || "" })); setEditingTeacherId(t.id); }}>Edit</button><button className="btn bd bxs" onClick={() => deleteTeacher(teacherForm.program, t.id)}>X</button></div></td>}
+                              {!isRetired && <td><div style={{ display: "flex", gap: 4 }}><button className="btn bg bxs" onClick={() => { setTeacherForm(p => ({ ...p, name: t.name, levels: t.levels || [], monthlyRate: t.monthlyRate || "" })); setEditingTeacherId(t.id); }}>Edit</button><button className="btn bo bxs" title="Retire this teacher/level and move the students to another teacher" onClick={() => openTransfer(t, teacherForm.program)}>Rotate</button><button className="btn bd bxs" onClick={() => deleteTeacher(teacherForm.program, t.id)}>X</button></div></td>}
                             </tr>
                           );
                         })}
                       </tbody>
                     </table>
                   )}
+                  {(() => {
+                    const rows = teacherSunsets.filter(x => x.semester_id === semesterFormOpen && ((teacherForm.program === "juniors" ? juniorTeachers : (adultTeachers[teacherForm.program] || [])).some(t => t.id === x.teacher_id)));
+                    if (!rows.length) return null;
+                    const all = [...juniorTeachers, ...(adultTeachers.brothers || []), ...(adultTeachers.sisters || [])];
+                    return (
+                      <div style={{ marginBottom: 10 }}>
+                        <div style={{ fontWeight: 700, fontSize: 12, marginBottom: 6 }}>Retired teacher / level combinations</div>
+                        {rows.map(x => { const from = all.find(t => t.id === x.teacher_id); const to = all.find(t => t.id === x.successor_teacher_id); const lbl = x.level === "" ? "" : ` (${teacherForm.program === "juniors" ? JUNIOR_LEVELS[Number(x.level)] : adultLevels[teacherForm.program][Number(x.level)]})`; return <div key={x.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontSize: 12, padding: "4px 0", borderBottom: "1px solid #f0ece2" }}><span>{`${from ? from.name : "Teacher"}${lbl} → ${to ? to.name : "—"} · from ${fmtDate(x.effective_date)}${x.reason ? " · " + x.reason : ""}`}</span>{!isRetired && <button className="btn bg bxs" onClick={() => reinstateCombo(x.id)}>Reinstate</button>}</div>; })}
+                      </div>
+                    );
+                  })()}
                   {!isRetired && (
                     <div style={{ background: "#f8f6f1", borderRadius: 10, padding: 12 }}>
                       <div style={{ fontWeight: 700, fontSize: 12, marginBottom: 8 }}>{editingTeacherId ? "Edit Teacher" : "Add Teacher"}</div>
@@ -2283,6 +2347,44 @@ export default function App() {
         </div>
       )}
 
+      {transferModal && (() => {
+        const m = transferModal;
+        const list = m.program === "juniors" ? juniorTeachers : (adultTeachers[m.program] || []);
+        const from = list.find(t => t.id === m.teacherId); if (!from) return null;
+        const sem = semesters.find(x => x.id === m.semesterId);
+        const lvls = programUsesTeacherLevels(m.program) ? [...(from.levels || [])].sort((a, b) => a - b) : [];
+        const labelOf = i => (m.program === "juniors" ? JUNIOR_LEVELS[i] : adultLevels[m.program][i]);
+        const group = comboEnrollments(m.teacherId, m.semesterId, m.program, m.level);
+        const receivers = transferReceivers(m);
+        return (
+          <div className="mbg" onClick={() => setTransferModal(null)} style={{ zIndex: 520 }}>
+            <div className="modal fade" onClick={e => e.stopPropagation()} style={{ maxWidth: 520 }}>
+              <h2 style={{ fontSize: 18, fontWeight: 700, marginBottom: 4 }}>Rotate teacher</h2>
+              <div style={{ fontSize: 12, color: "#888", marginBottom: 14 }}>{`${PROGRAMS[m.program]} · ${sem ? sem.label : ""}. Retires this teacher${lvls.length ? " and level" : ""} for new enrollments and moves their students mid-semester.`}</div>
+              <div className="fg" style={{ marginBottom: 12 }}><label>Teacher</label><input value={from.name} disabled /></div>
+              {lvls.length > 0 && <div className="fg" style={{ marginBottom: 12 }}><label>Level to retire</label><select value={m.level} onChange={e => setTransferModal(p => ({ ...p, level: e.target.value, toTeacherId: "" }))}>{lvls.map(i => <option key={i} value={i}>{`${labelOf(i)} (${comboEnrollments(m.teacherId, m.semesterId, m.program, i).length} students)`}</option>)}</select></div>}
+              <div className="fg" style={{ marginBottom: 12 }}><label>Receiving teacher *</label>
+                {receivers.length === 0 ? <div style={{ fontSize: 12, color: "var(--red)" }}>No other teacher is set up for this level in this semester. Add one in the Teachers list first.</div> : (
+                  <select value={m.toTeacherId} onChange={e => setTransferModal(p => ({ ...p, toTeacherId: e.target.value }))}><option value="">Select teacher...</option>{receivers.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</select>)}
+              </div>
+              <div className="r2" style={{ marginBottom: 12 }}>
+                <div className="fg"><label>Effective date</label><input type="date" min={sem ? sem.start_date : undefined} max={today()} value={m.date} onChange={e => setTransferModal(p => ({ ...p, date: e.target.value }))} /></div>
+                <div className="fg"><label>Reason (optional)</label><input value={m.reason} onChange={e => setTransferModal(p => ({ ...p, reason: e.target.value }))} placeholder="e.g. Scheduled rotation" /></div>
+              </div>
+              <div style={{ background: "#f8f6f1", borderRadius: 10, padding: 10, marginBottom: 12 }}>
+                <div style={{ fontWeight: 700, fontSize: 12, marginBottom: 4 }}>{`${group.length} student${group.length === 1 ? "" : "s"} will move`}</div>
+                <div style={{ fontSize: 12, color: "#666", maxHeight: 120, overflowY: "auto" }}>{group.length ? group.map(e => { const pe = personById.get(e.personId); return pe ? `${pe.firstName} ${pe.lastName}` : "-"; }).sort((a, b) => a.localeCompare(b)).join(", ") : "No students in this group."}</div>
+              </div>
+              <div style={{ fontSize: 11, color: "#999", marginBottom: 14 }}>Students keep their current price. The change is logged on each student and shown in their summary.</div>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button className="btn bp" onClick={submitTransfer} disabled={saving || !m.toTeacherId}>{saving ? "Moving..." : `Move ${group.length} student${group.length === 1 ? "" : "s"}`}</button>
+                <button className="btn bg" onClick={() => setTransferModal(null)}>Cancel</button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {issueTip && (
         <div onClick={() => setIssueTip(null)} style={{ position: "fixed", left: Math.max(8, Math.min(issueTip.x + 14, window.innerWidth - 300)), top: Math.max(8, Math.min(issueTip.y + 14, window.innerHeight - (60 + issueTip.issues.length * 20))), width: 280, background: "#fff", border: "1.5px solid #c0392b", borderRadius: 10, boxShadow: "0 8px 28px rgba(0,0,0,.2)", padding: "10px 12px", zIndex: 450, pointerEvents: isMobile ? "auto" : "none", fontSize: 12 }}>
           <div style={{ fontWeight: 700, color: "#c0392b", marginBottom: 4 }}>Needs attention</div>
@@ -2380,6 +2482,10 @@ export default function App() {
                 <input type="checkbox" checked={!!enr.financialFlag} onChange={e => toggleFinancialFlag(enr.id, e.target.checked)} style={{ width: 16, height: 16, accentColor: "#c0392b" }} />
                 <span><strong>Financial flag</strong>{enr.financialFlag && enr.financialFlagBy ? <span style={{ color: "#999" }}>{` — flagged by ${enr.financialFlagBy}${enr.financialFlagAt ? " on " + fmtDate(String(enr.financialFlagAt).slice(0, 10)) : ""}`}</span> : null}</span>
               </label>
+              {summaryTeacherHistory.length > 0 && (<>
+                <div style={lbl}>Teacher changes</div>
+                <div style={{ marginBottom: 12 }}>{summaryTeacherHistory.map(h => <div key={h.id} style={{ fontSize: 12, padding: "2px 0" }}>{`${fmtDate(h.effective_date)}: ${h.from_teacher_name || "-"} → ${h.to_teacher_name || "-"}${h.reason ? " (" + h.reason + ")" : ""}`}</div>)}</div>
+              </>)}
               <div style={lbl}>Payments</div>
               {summaryPayments.length === 0 ? <div style={{ fontSize: 12, color: "#aaa", marginBottom: 12 }}>No payments recorded.</div> : (
                 <table className="tbl" style={{ marginBottom: 12 }}><thead><tr><th>Date</th><th>Amount</th><th>Method</th><th>Note</th></tr></thead><tbody>{summaryPayments.map(pm => <tr key={pm.id}><td style={{ fontSize: 12 }}>{fmtDate(pm.payment_date)}</td><td style={{ fontSize: 12 }}>{`$${Number(pm.amount).toFixed(2)}`}</td><td style={{ fontSize: 12 }}>{pm.payment_method || "-"}</td><td style={{ fontSize: 11, color: "#888" }}>{pm.note || ""}</td></tr>)}</tbody></table>
