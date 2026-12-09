@@ -8,6 +8,7 @@ const supabase = createClient(supabaseUrl, supabaseKey);
 function mapPersonFromDb(p) {
   return {
     id: p.id, studentNum: p.student_num,
+    createdAt: p.created_at || null, updatedAt: p.updated_at || null,
     firstName: p.first_name, lastName: p.last_name,
     age: p.age, gender: p.gender,
     dateOfBirth: p.date_of_birth || "",
@@ -27,7 +28,7 @@ function mapPersonFromDb(p) {
   };
 }
 function mapFamilyFromDb(f) {
-  return { id: f.id, name: f.name, phone: f.phone, email: f.email, personIds: f.person_ids || [] };
+  return { id: f.id, name: f.name, phone: f.phone, email: f.email, personIds: f.person_ids || [], createdAt: f.created_at || null, updatedAt: f.updated_at || null };
 }
 function mapEnrollmentFromDb(e) {
   return {
@@ -41,6 +42,8 @@ function mapEnrollmentFromDb(e) {
     paymentHistory: e.payment_history || [],
     active: e.active, semesterLabel: e.semester_label,
     semesterId: e.semester_id || null,
+    createdAt: e.created_at || null, updatedAt: e.updated_at || null,
+    financialFlag: e.financial_flag === true, financialFlagBy: e.financial_flag_by || null, financialFlagAt: e.financial_flag_at || null,
   };
 }
 function mapPersonToDb(p) {
@@ -227,7 +230,62 @@ function enrollBalance(e) {
 }
 function cleanPhone(v) { return (v || "").replace(/\D/g, "").slice(0, 10); }
 function sanitizeMoneyInput(v) { const c = (v || "").replace(/[^\d.]/g, ""); const [w = "", ...r] = c.split("."); return r.length ? `${w}.${r.join("").slice(0, 2)}` : w; }
-function validEmail(v) { return !v || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v); }
+const EMAIL_RE = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.[A-Za-z]{2,}$/;
+function validEmail(v) {
+  if (!v) return true;
+  const t = String(v).trim();
+  if (t.length > 254 || t.includes("..")) return false;
+  const local = t.split("@")[0];
+  if (local.startsWith(".") || local.endsWith(".")) return false;
+  return EMAIL_RE.test(t);
+}
+const EMAIL_DOMAIN_FIXES = { "gmial.com": "gmail.com", "gmai.com": "gmail.com", "gmail.con": "gmail.com", "gmail.co": "gmail.com", "gamil.com": "gmail.com", "gmal.com": "gmail.com", "gnail.com": "gmail.com", "gmail.cm": "gmail.com", "hotmial.com": "hotmail.com", "hotmal.com": "hotmail.com", "hotmail.con": "hotmail.com", "hotmai.com": "hotmail.com", "yaho.com": "yahoo.com", "yahooo.com": "yahoo.com", "yahoo.con": "yahoo.com", "yhoo.com": "yahoo.com", "outlok.com": "outlook.com", "outlook.con": "outlook.com", "outloo.com": "outlook.com", "iclould.com": "icloud.com", "icloud.con": "icloud.com", "live.con": "live.com" };
+function suggestEmail(v) {
+  const t = String(v || "").trim(); const at = t.lastIndexOf("@");
+  if (at < 1) return "";
+  const fix = EMAIL_DOMAIN_FIXES[t.slice(at + 1).toLowerCase()];
+  return fix ? t.slice(0, at + 1) + fix : "";
+}
+const emailDomainCache = {};
+// Asks public DNS (dns.google) whether the email's domain can receive mail. Returns "ok", "invalid" or "unknown" (offline/timeout -> never blocks).
+async function checkEmailDomain(email) {
+  const domain = String(email || "").trim().split("@")[1];
+  if (!domain) return "unknown";
+  const key = domain.toLowerCase();
+  if (emailDomainCache[key]) return emailDomainCache[key];
+  const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 4000);
+  try {
+    const query = async type => (await fetch(`https://dns.google/resolve?name=${encodeURIComponent(key)}&type=${type}`, { signal: ctrl.signal })).json();
+    const mx = await query("MX");
+    let result;
+    if (mx.Status === 3) result = "invalid";
+    else if (mx.Answer && mx.Answer.some(a => a.type === 15)) result = "ok";
+    else { const a = await query("A"); result = (a.Status === 3 || !(a.Answer && a.Answer.length)) ? "invalid" : "ok"; }
+    emailDomainCache[key] = result; return result;
+  } catch { return "unknown"; } finally { clearTimeout(timer); }
+}
+
+const SORT_OPTIONS = [{ value: "name_asc", label: "A–Z" }, { value: "name_desc", label: "Z–A" }, { value: "modified_desc", label: "Last modified (newest)" }, { value: "modified_asc", label: "Last modified (oldest)" }];
+function sortList(items, mode, getName, getModified, extras) {
+  const arr = items.slice();
+  const nameCmp = (a, b) => String(getName(a) || "").localeCompare(String(getName(b) || ""), undefined, { sensitivity: "base", numeric: true });
+  const modVal = x => { const t = Date.parse((getModified && getModified(x)) || ""); return Number.isFinite(t) ? t : 0; };
+  if (extras && extras[mode]) return arr.sort((a, b) => extras[mode](a, b) || nameCmp(a, b));
+  if (mode === "name_desc") return arr.sort((a, b) => nameCmp(b, a));
+  if (mode === "modified_desc") return arr.sort((a, b) => modVal(b) - modVal(a) || nameCmp(a, b));
+  if (mode === "modified_asc") return arr.sort((a, b) => modVal(a) - modVal(b) || nameCmp(a, b));
+  return arr.sort(nameCmp);
+}
+function IssueBadge({ issues, onShow, onHide }) {
+  return (
+    <span role="img" aria-label={`Needs attention: ${issues.join("; ")}`} onMouseEnter={onShow} onMouseMove={onShow} onMouseLeave={onHide} onClick={e => { e.stopPropagation(); onShow(e); }} style={{ display: "inline-flex", marginLeft: 6, cursor: "help", verticalAlign: "middle" }}>
+      <svg width="18" height="16" viewBox="0 0 18 16" aria-hidden="true"><path d="M9 1.5 L16.8 14.5 H1.2 Z" fill="#fdecea" stroke="#c0392b" strokeWidth="1.6" strokeLinejoin="round" /><rect x="8.1" y="5.6" width="1.8" height="4.6" rx=".9" fill="#c0392b" /><circle cx="9" cy="12.2" r="1" fill="#c0392b" /></svg>
+    </span>
+  );
+}
+function SortSelect({ value, onChange, extra }) {
+  return <select value={value} onChange={e => onChange(e.target.value)} aria-label="Sort list" style={{ padding: "8px 10px", border: "1.5px solid #ddd", borderRadius: 8, fontSize: 13 }}>{[...(extra || []), ...SORT_OPTIONS].map(o => <option key={o.value} value={o.value}>{`Sort: ${o.label}`}</option>)}</select>;
+}
 function fmtPhone(v) { const d = (v || "").replace(/\D/g, ""); if (d.length < 4) return d; if (d.length < 7) return `(${d.slice(0, 3)}) ${d.slice(3)}`; return `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6, 10)}`; }
 function today() { return new Date().toLocaleDateString("en-CA"); }
 function fmtDate(d) { if (!d) return "-"; try { return new Date(d + "T12:00:00").toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" }); } catch { return d; } }
@@ -331,7 +389,23 @@ function AddressInput({ value, onChange }) {
   );
 }
 function PhoneInput({ value, onChange, placeholder }) { const [err, setErr] = useState(""); return <div><input value={fmtPhone(value)} onChange={e => { const c = cleanPhone(e.target.value); onChange(c); setErr(c && c.length < 10 ? "Must be 10 digits" : ""); }} placeholder={placeholder || "(613) 000-0000"} style={{ width: "100%", padding: "10px 13px", border: `1.5px solid ${err ? "#e74c3c" : "#ddd"}`, borderRadius: 8, fontSize: 15, fontFamily: "inherit", background: "#fafafa", color: "#1a1a1a" }} />{err && <div style={{ fontSize: 11, color: "#e74c3c", marginTop: 2 }}>{err}</div>}</div>; }
-function EmailInput({ value, onChange, placeholder }) { const [err, setErr] = useState(""); return <div><input value={value} type="email" onChange={e => { onChange(e.target.value); setErr(e.target.value && !validEmail(e.target.value) ? "Invalid email" : ""); }} placeholder={placeholder || "email@example.com"} style={{ width: "100%", padding: "10px 13px", border: `1.5px solid ${err ? "#e74c3c" : "#ddd"}`, borderRadius: 8, fontSize: 15, fontFamily: "inherit", background: "#fafafa", color: "#1a1a1a" }} />{err && <div style={{ fontSize: 11, color: "#e74c3c", marginTop: 2 }}>{err}</div>}</div>; }
+function EmailInput({ value, onChange, placeholder }) {
+  const [err, setErr] = useState(""); const [warn, setWarn] = useState(""); const [hint, setHint] = useState("");
+  async function verify(v) {
+    const t = (v || "").trim();
+    if (!t) { setErr(""); setWarn(""); setHint(""); return; }
+    if (!validEmail(t)) { setErr("Invalid email"); setWarn(""); setHint(""); return; }
+    setErr(""); setHint(suggestEmail(t));
+    const r = await checkEmailDomain(t);
+    setWarn(r === "invalid" ? "This email's domain doesn't appear to receive email. Double-check the spelling." : "");
+  }
+  return <div>
+    <input value={value} type="email" onChange={e => { onChange(e.target.value); setErr(e.target.value && !validEmail(e.target.value) ? "Invalid email" : ""); setWarn(""); setHint(""); }} onBlur={e => { const tr = e.target.value.trim(); if (tr !== e.target.value) onChange(tr); verify(tr); }} placeholder={placeholder || "email@example.com"} style={{ width: "100%", padding: "10px 13px", border: `1.5px solid ${err ? "#e74c3c" : warn ? "#e67e22" : "#ddd"}`, borderRadius: 8, fontSize: 15, fontFamily: "inherit", background: "#fafafa", color: "#1a1a1a" }} />
+    {err && <div style={{ fontSize: 11, color: "#e74c3c", marginTop: 2 }}>{err}</div>}
+    {hint && <div style={{ fontSize: 11, color: "#e67e22", marginTop: 2 }}>Did you mean <button type="button" onClick={() => { onChange(hint); setHint(""); verify(hint); }} style={{ border: "none", background: "none", color: "var(--g)", fontWeight: 700, cursor: "pointer", padding: 0, fontSize: 11, textDecoration: "underline" }}>{hint}</button>?</div>}
+    {warn && <div style={{ fontSize: 11, color: "#e67e22", marginTop: 2 }}>{warn}</div>}
+  </div>;
+}
 function MoneyInput({ value, onChange, placeholder, autoFocus = false, disabled = false }) { return <input type="text" inputMode="decimal" value={value} onChange={e => onChange(sanitizeMoneyInput(e.target.value))} placeholder={placeholder} autoFocus={autoFocus} disabled={disabled} style={{ width: "100%", padding: "10px 13px", border: "1.5px solid #ddd", borderRadius: 8, fontSize: 15, fontFamily: "inherit", background: disabled ? "#f2f2f2" : "#fafafa", color: disabled ? "#888" : "#1a1a1a" }} />; }
 
 function ReceiptView({ person, enrollment, payment, receiptNum, semesterLabel, onClose }) {
@@ -432,6 +506,21 @@ export default function App() {
   const [semesterForm, setSemesterForm] = useState({ academicYear: "", term: 1, label: "", startDate: "", endDate: "", isCurrent: false, pricing: { 1: "210", 2: "190", 3: "170", 4: "150" } });
   const [studentListRows, setStudentListRows] = useState([]);
   const [studentSearch, setStudentSearch] = useState("");
+  const [studentSort, setStudentSort] = useState("name_asc");
+  const [flaggedOnly, setFlaggedOnly] = useState(false);
+  const [incompleteOnly, setIncompleteOnly] = useState(false);
+  const [issueTip, setIssueTip] = useState(null);
+  const [emailVerifications, setEmailVerifications] = useState([]);
+  const [sendingVerification, setSendingVerification] = useState(false);
+  const [summaryEnrollmentId, setSummaryEnrollmentId] = useState(null);
+  const [summaryPayments, setSummaryPayments] = useState([]);
+  const [moveForm, setMoveForm] = useState(null);
+  const [hoverCard, setHoverCard] = useState(null);
+  const [followSearch, setFollowSearch] = useState(""); const [followSort, setFollowSort] = useState("due_asc");
+  const [familySearch, setFamilySearch] = useState(""); const [familySort, setFamilySort] = useState("name_asc");
+  const [lookupSort, setLookupSort] = useState("name_asc");
+  const [mailingSearch, setMailingSearch] = useState(""); const [mailingSort, setMailingSort] = useState("name_asc");
+  const [historySort, setHistorySort] = useState("date_desc"); const [historyMethod, setHistoryMethod] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [discountFilter, setDiscountFilter] = useState(false);
   const [paymentSearchMode, setPaymentSearchMode] = useState("individual");
@@ -510,6 +599,18 @@ export default function App() {
     }
     loadStudentList();
   }, [session, selectedSemesterId]);
+
+  useEffect(() => {
+    if (!session) return;
+    reloadVerifications();
+  }, [session]);
+
+  useEffect(() => {
+    if (!summaryEnrollmentId) { setSummaryPayments([]); return; }
+    let cancelled = false;
+    supabase.from("payments").select("*").eq("enrollment_id", summaryEnrollmentId).order("payment_date", { ascending: false }).then(({ data }) => { if (!cancelled) setSummaryPayments(data || []); });
+    return () => { cancelled = true; };
+  }, [summaryEnrollmentId]);
 
   useEffect(() => {
     if (!session || view !== "followups") return;
@@ -637,7 +738,7 @@ export default function App() {
   function exportLookupToCsv() {
     if (!lookupResults.length) return;
     const semLabel = selectedSemesterId === "all" ? "All Semesters" : ((semesters.find(s => s.id === selectedSemesterId) || {}).label || "");
-    const rows = lookupResults.map(person => {
+    const rows = sortedLookupResults.map(person => {
       const pes = enrollments.filter(e => e.personId === person.id && e.active && (selectedSemesterId === "all" || e.semesterId === selectedSemesterId));
       return {
         "Student #": person.studentNum || "",
@@ -674,7 +775,7 @@ export default function App() {
   function printLookupResults() {
     const popup = window.open("", "_blank", "width=960,height=1200"); if (!popup) { alert("Please allow pop-ups to print."); return; }
     const filters = [lookupQuery ? `Search: ${lookupQuery}` : null, lookupProgramFilter ? `Program: ${PROGRAMS[lookupProgramFilter]}` : null, lookupGenderFilter ? `Gender: ${lookupGenderFilter}` : null, lookupPaymentFilter ? `Payment: ${getPaymentTypeLabel(lookupPaymentFilter)}` : null].filter(Boolean);
-    const cards = lookupResults.map(person => {
+    const cards = sortedLookupResults.map(person => {
       const pes = enrollments.filter(e => e.personId === person.id && e.active && (selectedSemesterId === "all" || e.semesterId === selectedSemesterId));
       return `<section class="card"><div class="title">${escapeHtml(`${person.firstName} ${person.lastName}`)} <span class="student-num">${escapeHtml(person.studentNum || "-")}</span></div><div class="meta">${escapeHtml(`${person.gender || "-"} · Age ${person.age || "-"}${person.dateOfBirth ? " · DOB: " + fmtDob(person.dateOfBirth) : ""}`)}</div><div class="meta">${escapeHtml(person.phone ? fmtPhone(person.phone) : "")}</div><div class="meta">${escapeHtml(person.email || "")}</div>${(person.parent1Phone || person.parent1Email) ? `<div class="meta">${escapeHtml(`${[person.parent1First, person.parent1Last].filter(Boolean).join(" ")}${person.parent1Phone ? ` · ${fmtPhone(person.parent1Phone)}` : ""}${person.parent1Email ? ` · ${person.parent1Email}` : ""}`)}</div>` : ""}<div class="enrollments">${pes.map(e => `<div class="tag">${escapeHtml(getEnrollmentLookupLabel(e))}</div>`).join("")}</div></section>`;
     }).join("");
@@ -703,7 +804,7 @@ export default function App() {
     if (form.program === "juniors") { const a = parseInt(form.age); if (a < 6) return "Juniors must be at least 6 years old."; }
     if (form.hasAllergy === "") return "Please answer the medical/allergy question.";
     if (isAdult) { if (!form.phone) return "Phone is required for adult students."; if (form.phone.length < 10) return "Phone must be 10 digits."; if (!form.email) return "Email is required."; if (!validEmail(form.email)) return "Please enter a valid email."; }
-    if (isMinor) { if (!form.parent1First || !form.parent1Last) return "Parent 1 name is required."; if (!form.parent1Phone && !form.parent1Email) return "Parent 1 phone or email is required."; if (form.parent1Phone && form.parent1Phone.length < 10) return "Parent 1 phone must be 10 digits."; if (form.twoParents === "no" && (!form.emergencyFirst || !form.emergencyLast)) return "Emergency contact name required."; }
+    if (isMinor) { if (!form.parent1First || !form.parent1Last) return "Parent 1 name is required."; if (!form.parent1Phone && !form.parent1Email) return "Parent 1 phone or email is required."; if (form.parent1Email && !validEmail(form.parent1Email.trim())) return "Parent 1 email is not valid."; if (form.parent2Email && !validEmail(form.parent2Email.trim())) return "Parent 2 email is not valid."; if (form.parent1Phone && form.parent1Phone.length < 10) return "Parent 1 phone must be 10 digits."; if (form.twoParents === "no" && (!form.emergencyFirst || !form.emergencyLast)) return "Emergency contact name required."; }
     if (!form.teacherId) return "Please select a teacher.";
     if (isJunior && form.level === "") return "Please select a level.";
     return null;
@@ -746,10 +847,14 @@ export default function App() {
 
   async function submitEnrollment() {
     const err = validate(); if (err) { alert(err); return; }
+    const emailsToCheck = [...new Set([form.email, form.parent1Email, form.parent2Email].map(x => (x || "").trim()).filter(Boolean))];
+    const domainResults = await Promise.all(emailsToCheck.map(async em => [em, await checkEmailDomain(em)]));
+    const badEmails = domainResults.filter(x => x[1] === "invalid").map(x => x[0]);
+    if (badEmails.length && !window.confirm(`These email addresses use a domain that doesn't appear to receive email:\n\n${badEmails.join("\n")}\n\nSave anyway?`)) return;
     setSaving(true);
     try {
       const personId = form.editingEnrollId ? (persons.find(p => p.id === form.linkedPersonId) ? form.linkedPersonId : uid()) : (form.linkedPersonId || uid());
-      const personData = { id: personId, studentNum: (persons.find(p => p.id === personId) || {}).studentNum || nextStudentNum(), firstName: form.firstName, lastName: form.lastName, age: parseInt(form.age), ageOverride: form.ageOverride === true, dateOfBirth: form.dateOfBirth || null, gender: form.gender, phone: form.phone, email: form.email, address: form.address, notes: form.notes, parent1First: form.parent1First, parent1Last: form.parent1Last, parent1Phone: form.parent1Phone, parent1Email: form.parent1Email, parent2First: form.parent2First, parent2Last: form.parent2Last, parent2Phone: form.parent2Phone, parent2Email: form.parent2Email, twoParents: form.twoParents, mainContact: isAdult ? "self" : form.mainContact, emergencyFirst: form.emergencyFirst, emergencyLast: form.emergencyLast, emergencyPhone: form.emergencyPhone, emergencyRelationship: form.emergencyRelationship, hasAllergy: form.hasAllergy === "yes", allergyNote: form.allergyNote, photo: form.photo };
+      const personData = { updatedAt: new Date().toISOString(), id: personId, studentNum: (persons.find(p => p.id === personId) || {}).studentNum || nextStudentNum(), firstName: form.firstName, lastName: form.lastName, age: parseInt(form.age), ageOverride: form.ageOverride === true, dateOfBirth: form.dateOfBirth || null, gender: form.gender, phone: form.phone, email: (form.email || "").trim(), address: form.address, notes: form.notes, parent1First: form.parent1First, parent1Last: form.parent1Last, parent1Phone: form.parent1Phone, parent1Email: (form.parent1Email || "").trim(), parent2First: form.parent2First, parent2Last: form.parent2Last, parent2Phone: form.parent2Phone, parent2Email: (form.parent2Email || "").trim(), twoParents: form.twoParents, mainContact: isAdult ? "self" : form.mainContact, emergencyFirst: form.emergencyFirst, emergencyLast: form.emergencyLast, emergencyPhone: form.emergencyPhone, emergencyRelationship: form.emergencyRelationship, hasAllergy: form.hasAllergy === "yes", allergyNote: form.allergyNote, photo: form.photo };
       const { error: personErr } = await supabase.from("persons").upsert(mapPersonToDb(personData));
       if (personErr) throw personErr;
       setPersons(prev => { const idx = prev.findIndex(p => p.id === personId); if (idx >= 0) { const u = prev.slice(); u[idx] = personData; return u; } return [...prev, personData]; });
@@ -773,7 +878,7 @@ export default function App() {
         if (updatedEnroll) {
           const updatedRate = form.monthlyRate || 0;
           const paymentValues = buildEnrollmentPaymentValues(updatedEnroll.program, updatedRate, updatedEnroll.paymentHistory || []);
-          const newE = normalizeEnrollmentRecord({ ...updatedEnroll, teacherId: form.teacherId, teacherName: form.teacherName, level: form.level, levelName: form.levelName, monthlyRate: updatedRate, semesterTotal: paymentValues.semesterTotal, amountPaid: paymentValues.amountPaid, paymentType: form.paymentType, paymentMethod: paymentValues.paymentMethod, waiverType: form.waiverType, discountedAmount: paymentValues.discountedAmount, paymentHistory: paymentValues.paymentHistory });
+          const newE = normalizeEnrollmentRecord({ ...updatedEnroll, updatedAt: new Date().toISOString(), teacherId: form.teacherId, teacherName: form.teacherName, level: form.level, levelName: form.levelName, monthlyRate: updatedRate, semesterTotal: paymentValues.semesterTotal, amountPaid: paymentValues.amountPaid, paymentType: form.paymentType, paymentMethod: paymentValues.paymentMethod, waiverType: form.waiverType, discountedAmount: paymentValues.discountedAmount, paymentHistory: paymentValues.paymentHistory });
           const { error: eErr } = await supabase.from("enrollments").upsert(mapEnrollmentToDb(newE));
           if (eErr) throw eErr;
           setEnrollments(prev => prev.map(e => e.id === form.editingEnrollId ? newE : e));
@@ -802,6 +907,7 @@ export default function App() {
         if (payErr) throw payErr;
       }
       setEnrollments(prev => [...prev, enrollData]);
+      autoSendVerification(personData);
       setForm(INIT_FORM); setView("dashboard");
     } catch (err) { alert("Error saving: " + (err.message || JSON.stringify(err))); }
     setSaving(false);
@@ -816,6 +922,7 @@ export default function App() {
       const { error: enrollErr2 } = await supabase.from("enrollments").upsert(mapEnrollmentToDb(holdError.enrollData));
       if (enrollErr2) throw enrollErr2;
       setEnrollments(prev => [...prev, holdError.enrollData]);
+      autoSendVerification(personById.get(holdError.enrollData.personId));
       setHoldError(null);
       setForm(INIT_FORM); setView("dashboard");
     } catch (err) { alert("Error overriding hold: " + (err.message || JSON.stringify(err))); }
@@ -881,6 +988,7 @@ export default function App() {
         ? await supabase.from("student_list_view").select("*").in("person_id", affectedPersonIds).eq("semester_id", currentSemester.id)
         : { data: [] };
       setStudentListRows(prev => prev.map(r => { const match = (refreshed || []).find(x => x.enrollment_id === r.enrollment_id); return match || r; }));
+      reloadEnrollments();
 
       const stillOwing = (refreshed || []).filter(r => ["instalment", "partial"].includes(r.payment_type) && Number(r.outstanding_balance) > 0);
       setSelectedPaymentTarget(null);
@@ -918,6 +1026,7 @@ export default function App() {
     if (refreshedEnroll) setStudentListRows(prev => prev.map(r => r.enrollment_id === enrollmentId ? refreshedEnroll : r));
     const { data } = await supabase.from("payments").select("*").order("payment_date", { ascending: false });
     setPaymentHistoryRows(data || []);
+    reloadEnrollments();
   }
 
   function openHistoryEdit(row) { setEditingPaymentRow(row.id); setEditHistoryForm({ amount: String(row.amount), date: row.payment_date, method: row.payment_method || "Cash", note: row.note || "" }); }
@@ -1010,6 +1119,145 @@ export default function App() {
     if (!window.confirm("Remove?")) return; setSaving(true);
     try { await supabase.from("teachers").delete().eq("id", teacherId); if (program === "juniors") setJuniorTeachers(p => p.filter(x => x.id !== teacherId)); else setAdultTeachers(p => ({ ...p, [program]: p[program].filter(x => x.id !== teacherId) })); }
     catch { setTeacherMsg("Could not delete teacher."); setTimeout(() => setTeacherMsg(""), 2500); }
+    setSaving(false);
+  }
+
+  async function reloadEnrollments() {
+    const { data, error } = await supabase.from("enrollments").select("*").order("created_at", { ascending: true });
+    if (!error && data) setEnrollments(data.map(mapEnrollmentFromDb).map(normalizeEnrollmentRecord));
+  }
+  async function reloadStudentList() {
+    let query = supabase.from("student_list_view").select("*");
+    if (selectedSemesterId !== "all") query = query.eq("semester_id", selectedSemesterId);
+    const { data } = await query;
+    setStudentListRows(data || []);
+  }
+  async function toggleFinancialFlag(enrollmentId, value) {
+    const by = (session && session.user && session.user.email) || "unknown";
+    const patch = { financial_flag: value, financial_flag_by: value ? by : null, financial_flag_at: value ? new Date().toISOString() : null };
+    const { error } = await supabase.from("enrollments").update(patch).eq("id", enrollmentId);
+    if (error) { alert("Couldn't save the financial flag. Make sure the financial-flag SQL has been run in Supabase.\n\n" + error.message); return; }
+    setEnrollments(prev => prev.map(e => e.id === enrollmentId ? { ...e, financialFlag: value, financialFlagBy: patch.financial_flag_by, financialFlagAt: patch.financial_flag_at, updatedAt: new Date().toISOString() } : e));
+  }
+  const enrollmentById = new Map(enrollments.map(x => [x.id, x]));
+  const personById = new Map(persons.map(x => [x.id, x]));
+  function modifiedOfEnrollment(enrollmentId, personId) {
+    const en = enrollmentById.get(enrollmentId); const pe = personById.get(personId);
+    const times = [en && (en.updatedAt || en.createdAt), pe && (pe.updatedAt || pe.createdAt)].map(v => Date.parse(v || "")).filter(Number.isFinite);
+    return times.length ? new Date(Math.max(...times)).toISOString() : "";
+  }
+  async function reloadVerifications() {
+    // token column is deliberately not readable from the browser
+    const { data, error } = await supabase.from("email_verifications").select("id,person_id,email,sent_at,verified_at,send_error");
+    if (!error) setEmailVerifications(data || []);
+  }
+  function getPrimaryContact(person) {
+    const minor = (person.age || 0) > 0 && person.age < 18;
+    if (!minor) return { label: "Student", email: (person.email || "").trim(), phone: person.phone || "" };
+    const mk = n => ({ label: `Parent ${n}`, email: (person[`parent${n}Email`] || "").trim(), phone: person[`parent${n}Phone`] || "" });
+    const order = person.mainContact === "parent2" ? [2, 1] : [1, 2];
+    const first = mk(order[0]); const second = mk(order[1]);
+    return !first.email && second.email ? second : first;
+  }
+  function getEmailVerification(email) {
+    const key = (email || "").trim().toLowerCase();
+    if (!key) return { status: "none" };
+    const rows = emailVerifications.filter(v => (v.email || "").toLowerCase() === key);
+    if (!rows.length) return { status: "none" };
+    const ok = rows.find(v => v.verified_at);
+    if (ok) return { status: "verified", at: ok.verified_at };
+    const latest = rows.slice().sort((a, b) => String(b.sent_at).localeCompare(String(a.sent_at)))[0];
+    return latest.send_error ? { status: "failed", error: latest.send_error, at: latest.sent_at } : { status: "pending", at: latest.sent_at };
+  }
+  function getDataIssues(person, enr) {
+    if (!person) return [];
+    const out = [];
+    const minor = (person.age || 0) > 0 && person.age < 18;
+    if (!person.dateOfBirth) out.push("Date of birth is missing");
+    if (!person.gender) out.push("Gender is missing");
+    const c = getPrimaryContact(person);
+    if (minor) {
+      if (!person.parent1First && !person.parent1Last) out.push("No parent or guardian listed");
+      if (!person.parent1Phone && !person.parent1Email && !person.parent2Phone && !person.parent2Email) out.push("No parent phone or email on file");
+      else { if (!c.email) out.push("Primary contact has no email"); if (!c.phone) out.push("Primary contact has no phone number"); }
+      if (person.twoParents === "no" && (!person.emergencyFirst || !person.emergencyLast)) out.push("Emergency contact is missing");
+    } else {
+      if (!c.email) out.push("No email on file");
+      if (!c.phone) out.push("No phone number on file");
+    }
+    [["Student", person.email], ["Parent 1", person.parent1Email], ["Parent 2", person.parent2Email]].forEach(([label, em]) => { if (em && !validEmail(String(em).trim())) out.push(`${label} email format is invalid (${em})`); });
+    if (c.email && validEmail(c.email)) {
+      const v = getEmailVerification(c.email);
+      if (v.status === "failed") out.push(`Verification email couldn't be delivered to ${c.email} (${v.error})`);
+      else if (v.status === "pending") { const days = Math.floor((Date.now() - Date.parse(v.at)) / 86400000); if (days >= 7) out.push(`Email still not confirmed (sent ${days} days ago)`); }
+    }
+    if (enr) {
+      if (!enr.teacherId) out.push("No teacher assigned");
+      if (enr.program === "juniors" && (enr.level === "" || enr.level == null)) out.push("No level set");
+    }
+    return out;
+  }
+  async function requestVerificationEmail(person, email, force) {
+    try {
+      const { data: { session: sess } } = await supabase.auth.getSession();
+      const r = await fetch("/api/send-verification", { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${sess ? sess.access_token : ""}` }, body: JSON.stringify({ personId: person.id, email, force: !!force }) });
+      let body = null; try { body = await r.json(); } catch { body = null; }
+      if (r.status === 404 || (r.ok && !(body && body.status))) return { ok: false, unavailable: true, message: "Verification emails only work on the deployed site (or with `vercel dev`), not `npm run dev`." };
+      await reloadVerifications();
+      if (!r.ok) return { ok: false, message: (body && body.error) || `Request failed (${r.status})` };
+      return { ok: true, status: body.status };
+    } catch (err) { return { ok: false, message: err.message || "Network error" }; }
+  }
+  async function autoSendVerification(person) {
+    if (!person) return;
+    const c = getPrimaryContact(person);
+    if (!c.email || !validEmail(c.email)) return;
+    const r = await requestVerificationEmail(person, c.email, false);
+    if (!r.ok && !r.unavailable) alert(`${person.firstName} was enrolled, but the verification email to ${c.email} couldn't be sent:\n\n${r.message}`);
+  }
+  async function sendVerificationFromSummary(person, email) {
+    setSendingVerification(true);
+    const r = await requestVerificationEmail(person, email, true);
+    setSendingVerification(false);
+    if (!r.ok) { alert(r.message); return; }
+    alert(r.status === "already_verified" ? `${email} is already confirmed.` : `Verification email sent to ${email}.`);
+  }
+  const sortedLookupResults = sortList(lookupResults, lookupSort, x => `${x.firstName} ${x.lastName}`, x => x.updatedAt || x.createdAt);
+
+  function getMoveTargets(enr) { return semesters.filter(sm => !enrollments.some(x => x.personId === enr.personId && x.semesterId === sm.id)); }
+  function getMoveTeachers(enr, semId) {
+    if (!semId) return [];
+    if (enr.program === "juniors") return juniorTeachers.filter(t => t.semesterId === semId && t.levels.includes(parseInt(enr.level)));
+    return (adultTeachers[enr.program] || []).filter(t => t.semesterId === semId);
+  }
+  function computeMove(enr, mf) {
+    const sm = semesters.find(x => x.id === mf.semesterId); if (!sm) return null;
+    const teacher = getMoveTeachers(enr, mf.semesterId).find(t => t.id === mf.teacherId) || null;
+    const rate = enr.program === "juniors" ? roundMoney(enr.monthlyRate || 0) : roundMoney(teacher ? teacher.monthlyRate : 0);
+    const total = enr.program === "juniors" ? getJuniorBaseRate(1, sm.id, semesterPricing) : getAdultProgramTotal(enr.program, rate, semesterMonths);
+    const waived = enr.paymentType === "waived";
+    const discount = waived ? total : Math.min(total, roundMoney(parseFloat(mf.discount) || 0));
+    const due = waived ? 0 : roundMoney(Math.max(0, total - discount));
+    const paid = roundMoney(enr.amountPaid || 0);
+    const balance = waived ? 0 : roundMoney(due - paid);
+    let newType = enr.paymentType;
+    if (!waived) { if (balance > 0 && newType === "full") newType = "partial"; else if (balance <= 0 && paid > 0 && (newType === "partial" || newType === "instalment")) newType = "full"; }
+    return { semester: sm, teacher, rate, total, discount, due, paid, balance, newType };
+  }
+  async function applyMove(enr) {
+    if (!moveForm || !moveForm.semesterId) { alert("Choose a semester."); return; }
+    const m = computeMove(enr, moveForm);
+    if (!m || !m.teacher) { alert("Choose a teacher for the new semester."); return; }
+    if (!window.confirm(`Move ${(personById.get(enr.personId) || {}).firstName || "this student"} to ${m.semester.label}?\n\nNew total: $${m.total.toFixed(2)}\nDiscount: $${m.discount.toFixed(2)}\nAlready paid: $${m.paid.toFixed(2)}\nNew balance: $${m.balance.toFixed(2)}\n\nExisting payments stay attached to this enrollment.`)) return;
+    setSaving(true);
+    try {
+      const update = { semester_id: m.semester.id, semester_label: m.semester.label, teacher_id: m.teacher.id, teacher_name: m.teacher.name, monthly_rate: m.rate, semester_total: m.total, discounted_amount: m.discount, payment_type: m.newType };
+      const { error } = await supabase.from("enrollments").update(update).eq("id", enr.id);
+      if (error) throw error;
+      await Promise.all([reloadEnrollments(), reloadStudentList()]);
+      setMoveForm(null);
+      alert(`Moved to ${m.semester.label}. Balance is now $${m.balance.toFixed(2)}.${m.newType !== enr.paymentType ? ` Status changed to ${getPaymentTypeLabel(m.newType)}.` : ""}${m.newType === "partial" && enr.paymentType !== "partial" ? " Set a follow-up date from the Payments page if needed." : ""}`);
+    } catch (err) { alert("Couldn't move the enrollment: " + (err.message || JSON.stringify(err))); }
     setSaving(false);
   }
 
@@ -1157,17 +1405,27 @@ export default function App() {
             <option value="partial">Partial</option>
             <option value="waived">Waived</option>
           </select>
+          <SortSelect value={studentSort} onChange={setStudentSort} extra={[{ value: "balance_desc", label: "Balance (high to low)" }, { value: "status", label: "Payment status" }]} />
           <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13 }}><input type="checkbox" checked={discountFilter} onChange={e => setDiscountFilter(e.target.checked)} />Has discount</label>
+          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13 }}><input type="checkbox" checked={flaggedOnly} onChange={e => setFlaggedOnly(e.target.checked)} />Flagged only</label>
+          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13 }}><input type="checkbox" checked={incompleteOnly} onChange={e => setIncompleteOnly(e.target.checked)} />Incomplete info only</label>
         </div>
 
         {(() => {
           const q = studentSearch.trim().toLowerCase();
-          const rows = studentListRows.filter(r =>
+          const statusRank = { partial: 0, instalment: 1, full: 2, waived: 3 };
+          const filtered = studentListRows.filter(r =>
             r.program === activeProg &&
             (!q || `${r.first_name} ${r.last_name}`.toLowerCase().includes(q) || (r.teacher_name || "").toLowerCase().includes(q) || (r.level_name || r.level || "").toLowerCase().includes(q)) &&
             (!statusFilter || r.payment_type === statusFilter) &&
-            (!discountFilter || Number(r.discounted_amount) > 0)
+            (!discountFilter || Number(r.discounted_amount) > 0) &&
+            (!flaggedOnly || (enrollmentById.get(r.enrollment_id) || {}).financialFlag) &&
+            (!incompleteOnly || getDataIssues(personById.get(r.person_id), enrollmentById.get(r.enrollment_id)).length > 0)
           );
+          const rows = sortList(filtered, studentSort, r => `${r.first_name} ${r.last_name}`, r => modifiedOfEnrollment(r.enrollment_id, r.person_id), {
+            balance_desc: (a, b) => Number(b.outstanding_balance || 0) - Number(a.outstanding_balance || 0),
+            status: (a, b) => (statusRank[a.payment_type] ?? 9) - (statusRank[b.payment_type] ?? 9),
+          });
           if (rows.length === 0) return (
             <div className="card" style={{ textAlign: "center", padding: "32px 16px", color: "#ccc" }}>
               <div style={{ fontSize: 14, marginBottom: 10 }}>{`No students match`}</div>
@@ -1177,20 +1435,28 @@ export default function App() {
           return (
             <div className="card" style={{ overflowX: "auto" }}>
               <div className="sec">{`${PROGRAMS[activeProg]} — ${rows.length} students`}</div>
-              <table className="tbl" style={{ minWidth: isMobile ? 500 : "auto" }}>
-                <thead><tr><th>Name</th><th>Level / Teacher</th><th>Payment</th><th>Bal.</th><th></th></tr></thead>
+              <table className="tbl" style={{ minWidth: isMobile ? 540 : "auto" }}>
+                <thead><tr><th>Name</th><th>Level / Teacher</th><th>Payment</th><th>Bal.</th><th></th><th style={{ textAlign: "center" }} title="Financial flag">Flag</th></tr></thead>
                 <tbody>
                   {rows.map(r => {
-                    const person = persons.find(p => p.id === r.person_id);
-                    const enr = enrollments.find(x => x.id === r.enrollment_id);
+                    const enr = enrollmentById.get(r.enrollment_id);
                     const lastPay = enr && enr.paymentHistory && enr.paymentHistory[enr.paymentHistory.length - 1];
+                    const flagged = !!(enr && enr.financialFlag);
+                    const issues = getDataIssues(personById.get(r.person_id), enr);
                     return (
                       <tr key={r.enrollment_id} style={{ background: rowColorFor(r.payment_type) }}>
-                        <td><div style={{ fontWeight: 600, fontSize: 13 }}>{`${r.first_name} ${r.last_name}`}</div>{Number(r.discounted_amount) > 0 && <span style={{ fontSize: 9, background: "#555", color: "#fff", padding: "1px 5px", borderRadius: 3 }}>Discount</span>}</td>
+                        <td style={flagged ? { borderLeft: "4px solid var(--red)" } : undefined}>
+                          <div style={{ display: "flex", alignItems: "center" }}>
+                          <div style={{ fontWeight: 600, fontSize: 13, cursor: "pointer", textDecoration: "underline dotted #bbb" }} title="Click for student summary" onClick={() => { setHoverCard(null); setMoveForm(null); setSummaryEnrollmentId(r.enrollment_id); }} onMouseEnter={ev => { if (!isMobile) setHoverCard({ id: r.enrollment_id, x: ev.clientX, y: ev.clientY }); }} onMouseMove={ev => { if (!isMobile) setHoverCard(h => h && { ...h, x: ev.clientX, y: ev.clientY }); }} onMouseLeave={() => setHoverCard(null)}>{`${r.first_name} ${r.last_name}`}</div>
+                          {issues.length > 0 && <IssueBadge issues={issues} onShow={ev => { setHoverCard(null); setIssueTip({ x: ev.clientX, y: ev.clientY, issues }); }} onHide={() => { if (!isMobile) setIssueTip(null); }} />}
+                          </div>
+                          {Number(r.discounted_amount) > 0 && <span style={{ fontSize: 9, background: "#555", color: "#fff", padding: "1px 5px", borderRadius: 3 }}>Discount</span>}
+                        </td>
                         <td style={{ fontSize: 12 }}><div>{r.level_name || r.level || "—"}</div><div style={{ fontSize: 10, color: "#888" }}>{r.teacher_name || "No teacher"}</div></td>
                         <td><span style={{ fontSize: 10 }}>{ptypeLabel(r.payment_type)}</span>{lastPay && <div style={{ fontSize: 10, color: "#bbb" }}>{fmtDate(lastPay.date)}</div>}</td>
                         <td><span className={Number(r.outstanding_balance) > 0 ? "brr" : "bgg"} style={{ fontSize: 11 }}>{`$${Number(r.outstanding_balance || 0).toFixed(2)}`}</span></td>
                         <td><div style={{ display: "flex", gap: 3, flexWrap: "wrap" }}>{enr && <button className="btn bg bxs" onClick={() => openEditEnrollment(enr)}>Edit</button>}{["instalment", "partial"].includes(r.payment_type) && Number(r.outstanding_balance) > 0 && enr && <button className="btn bgold bxs" onClick={() => { setPaymentSearchMode("individual"); setSelectedPaymentTarget({ type: "individual", enrollmentId: r.enrollment_id, personId: r.person_id, name: `${r.first_name} ${r.last_name}`, balance: Number(r.outstanding_balance) }); setView("payments"); }}>+Pay</button>}{lastPay && enr && <button className="btn bo bxs" onClick={() => issueReceiptFor(enr, lastPay)}>Rec.</button>}{enr && <button className="btn bd bxs" onClick={() => deleteEnrollment(enr.id)}>Del</button>}</div></td>
+                        <td style={{ textAlign: "center" }}>{enr && <input type="checkbox" checked={flagged} onChange={e => toggleFinancialFlag(enr.id, e.target.checked)} title={flagged ? `Flagged${enr.financialFlagBy ? " by " + enr.financialFlagBy : ""}` : "Flag for financial follow-up"} aria-label={`Financial flag for ${r.first_name} ${r.last_name}`} style={{ width: 16, height: 16, cursor: "pointer", accentColor: "#c0392b" }} />}</td>
                       </tr>
                     );
                   })}
@@ -1303,8 +1569,8 @@ export default function App() {
       const currentSemester = semesters.find(s => s.is_current);
       const q = paymentSearchQuery.trim().toLowerCase();
       const candidateRows = studentListRows.filter(r => currentSemester && r.semester_id === currentSemester.id && Number(r.outstanding_balance) > 0);
-      const individualMatches = paymentSearchMode === "individual" ? candidateRows.filter(r => !q || `${r.first_name} ${r.last_name}`.toLowerCase().includes(q)) : [];
-      const familyMatches = paymentSearchMode === "family" ? families.filter(fm => !q || (fm.name || "").toLowerCase().includes(q)) : [];
+      const individualMatches = paymentSearchMode === "individual" ? sortList(candidateRows.filter(r => !q || `${r.first_name} ${r.last_name}`.toLowerCase().includes(q)), "name_asc", r => `${r.first_name} ${r.last_name}`) : [];
+      const familyMatches = paymentSearchMode === "family" ? sortList(families.filter(fm => !q || (fm.name || "").toLowerCase().includes(q)), "name_asc", fm => fm.name || "") : [];
       return (
         <div className="fade" style={{ padding: pad, maxWidth: 640 }}>
           <h1 style={{ fontSize: isMobile ? 22 : 26, fontWeight: 700, marginBottom: 2 }}>Payments</h1>
@@ -1318,11 +1584,17 @@ export default function App() {
               </div>
               {paymentSearchMode === "history" ? (() => {
                 const hq = historySearch.trim().toLowerCase();
-                const rows = paymentHistoryRows.filter(row => { const person = persons.find(p => p.id === row.person_id); const name = person ? `${person.firstName} ${person.lastName}` : ""; return !hq || name.toLowerCase().includes(hq); });
+                const rowsFiltered = paymentHistoryRows.filter(row => { const person = persons.find(p => p.id === row.person_id); const name = person ? `${person.firstName} ${person.lastName}` : ""; return !hq || name.toLowerCase().includes(hq); }).filter(row => !historyMethod || row.payment_method === historyMethod);
+                const historyMethods = [...new Set(paymentHistoryRows.map(r => r.payment_method).filter(Boolean))].sort();
+                const rows = sortList(rowsFiltered, historySort, row => { const pe = personById.get(row.person_id); return pe ? `${pe.firstName} ${pe.lastName}` : ""; }, row => row.created_at || row.payment_date, { date_desc: (a, b) => String(b.payment_date || "").localeCompare(String(a.payment_date || "")), date_asc: (a, b) => String(a.payment_date || "").localeCompare(String(b.payment_date || "")), amount_desc: (a, b) => Number(b.amount) - Number(a.amount) });
                 return (
                   <div className="card" style={{ overflowX: "auto" }}>
                     <div className="sec">Payment History</div>
-                    <input value={historySearch} onChange={e => setHistorySearch(e.target.value)} placeholder="Search by student name..." style={{ width: "100%", padding: "10px 12px", border: "1.5px solid #ddd", borderRadius: 8, fontSize: 14, marginBottom: 12 }} />
+                    <input value={historySearch} onChange={e => setHistorySearch(e.target.value)} placeholder="Search by student name..." style={{ width: "100%", padding: "10px 12px", border: "1.5px solid #ddd", borderRadius: 8, fontSize: 14, marginBottom: 8 }} />
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+                      <select value={historyMethod} onChange={e => setHistoryMethod(e.target.value)} style={{ padding: "8px 10px", border: "1.5px solid #ddd", borderRadius: 8, fontSize: 13 }}><option value="">All methods</option>{historyMethods.map(m => <option key={m} value={m}>{m}</option>)}</select>
+                      <SortSelect value={historySort} onChange={setHistorySort} extra={[{ value: "date_desc", label: "Payment date (newest)" }, { value: "date_asc", label: "Payment date (oldest)" }, { value: "amount_desc", label: "Amount (high to low)" }]} />
+                    </div>
                     {rows.length === 0 ? <div style={{ color: "#aaa", fontSize: 13, padding: 8 }}>No payments recorded yet.</div> : (
                       <table className="tbl" style={{ minWidth: isMobile ? 620 : "auto" }}>
                         <thead><tr><th>Date</th><th>Student</th><th>Semester</th><th>Amount</th><th>Method</th><th>Note</th><th></th></tr></thead>
@@ -1418,7 +1690,11 @@ export default function App() {
     if (view === "followups") return (
       <div className="fade" style={{ padding: pad }}>
         <h1 style={{ fontSize: isMobile ? 22 : 26, fontWeight: 700, marginBottom: 2 }}>Follow-ups</h1>
-        <p style={{ color: "#aaa", fontSize: 13, marginBottom: 16 }}>{`${followUpRows.length} ${followUpRows.length === 1 ? "student" : "students"} due for follow-up`}</p>
+        <p style={{ color: "#aaa", fontSize: 13, marginBottom: 12 }}>{`${followUpRows.length} ${followUpRows.length === 1 ? "student" : "students"} due for follow-up`}</p>
+        <div className="card" style={{ padding: 12, marginBottom: 14, display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+          <input value={followSearch} onChange={e => setFollowSearch(e.target.value)} placeholder="Search name or program..." style={{ flex: "1 1 200px", padding: "8px 12px", border: "1.5px solid #ddd", borderRadius: 8, fontSize: 13 }} />
+          <SortSelect value={followSort} onChange={setFollowSort} extra={[{ value: "due_asc", label: "Due date (oldest first)" }, { value: "balance_desc", label: "Balance (high to low)" }]} />
+        </div>
         {followUpRows.length === 0 ? (
           <div className="card" style={{ textAlign: "center", padding: "32px 16px", color: "#ccc" }}>Nothing due right now.</div>
         ) : (
@@ -1426,7 +1702,7 @@ export default function App() {
             <table className="tbl" style={{ minWidth: isMobile ? 500 : "auto" }}>
               <thead><tr><th>Name</th><th>Program</th><th>Balance</th><th>Due</th><th></th></tr></thead>
               <tbody>
-                {followUpRows.map(r => (
+                {sortList(followUpRows.filter(r => { const fq = followSearch.trim().toLowerCase(); return !fq || `${r.first_name} ${r.last_name}`.toLowerCase().includes(fq) || (PROGRAMS[r.program] || r.program || "").toLowerCase().includes(fq); }), followSort, r => `${r.first_name} ${r.last_name}`, r => modifiedOfEnrollment(r.enrollment_id, r.person_id), { due_asc: (a, b) => String(a.follow_up_date || "").localeCompare(String(b.follow_up_date || "")), balance_desc: (a, b) => Number(b.outstanding_balance || 0) - Number(a.outstanding_balance || 0) }).map(r => (
                   <tr key={r.enrollment_id}>
                     <td style={{ fontWeight: 600, fontSize: 13 }}>{`${r.first_name} ${r.last_name}`}</td>
                     <td style={{ fontSize: 12 }}>{PROGRAMS[r.program] || r.program}</td>
@@ -1450,9 +1726,13 @@ export default function App() {
     if (view === "families") return (
       <div className="fade" style={{ padding: pad }}>
         <h1 style={{ fontSize: isMobile ? 20 : 24, fontWeight: 700, marginBottom: 4 }}>Families</h1>
-        <p style={{ color: "#aaa", fontSize: 13, marginBottom: 14 }}>{`${families.length} ${families.length === 1 ? "family" : "families"} — Tarteel Juniors`}</p>
+        <p style={{ color: "#aaa", fontSize: 13, marginBottom: 12 }}>{`${families.length} ${families.length === 1 ? "family" : "families"} — Tarteel Juniors`}</p>
+        <div className="card" style={{ padding: 12, marginBottom: 14, display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+          <input value={familySearch} onChange={e => setFamilySearch(e.target.value)} placeholder="Search family or child name..." style={{ flex: "1 1 200px", padding: "8px 12px", border: "1.5px solid #ddd", borderRadius: 8, fontSize: 13 }} />
+          <SortSelect value={familySort} onChange={setFamilySort} />
+        </div>
         {families.length === 0 ? <div className="card" style={{ textAlign: "center", padding: 40, color: "#ccc" }}>No families yet.</div>
-          : families.map(fam => {
+          : sortList(families.filter(fm => { const fq = familySearch.trim().toLowerCase(); return !fq || (fm.name || "").toLowerCase().includes(fq) || (fm.personIds || []).some(id => { const pe = personById.get(id); return pe && `${pe.firstName} ${pe.lastName}`.toLowerCase().includes(fq); }); }), familySort, fm => fm.name || "", fm => fm.updatedAt || fm.createdAt).map(fam => {
             const familyJuniorSemesterIds = [...new Set(enrollments.filter(e => (fam.personIds || []).includes(e.personId) && e.active && e.program === "juniors").map(e => e.semesterId))];
             const perSemesterBilling = familyJuniorSemesterIds.map(semId => ({ semester: semesters.find(s => s.id === semId), billing: calcFamilyBilling(fam, persons, enrollments, semId, semesterPricing) }));
             const totalBalance = roundMoney(perSemesterBilling.reduce((a, x) => a + Math.max(0, x.billing.balance), 0));
@@ -1553,11 +1833,11 @@ export default function App() {
                   <div className="fg"><label>Teacher</label><select value={lookupTeacherFilter} onChange={e => handleLookupTeacherFilter(e.target.value)}><option value="">All teachers</option>{teacherOptions.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}</select></div>
                 </div>
                 <div className="fg" style={{ marginTop: 12 }}><label>Payment Status</label><select value={lookupPaymentFilter} onChange={e => handleLookupPaymentFilter(e.target.value)}><option value="">All payment types</option>{PAYMENT_FILTER_OPTIONS.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select></div>
-                {hasInput && <div style={{ marginTop: 10, fontSize: 12, color: "#888", fontWeight: 600 }}>{`${lookupResults.length} ${lookupResults.length === 1 ? "student" : "students"} found`}</div>}
+                {hasInput && <div style={{ marginTop: 10, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}><span style={{ fontSize: 12, color: "#888", fontWeight: 600 }}>{`${lookupResults.length} ${lookupResults.length === 1 ? "student" : "students"} found`}</span><SortSelect value={lookupSort} onChange={setLookupSort} /></div>}
                 {lookupResults.length > 0 && <div style={{ marginTop: 10, display: "flex", gap: 8, flexWrap: "wrap" }}><button className="btn bo bsm" onClick={printLookupResults}>Print / Save PDF</button><button className="btn bo bsm" onClick={exportLookupToCsv}>Save as CSV</button></div>}
                 {hasInput && !lookupResults.length && <div style={{ marginTop: 10, fontSize: 13, color: "#bbb" }}>No results.</div>}
               </div>
-              {lookupResults.map(person => {
+              {sortedLookupResults.map(person => {
                 const fam = families.find(fm => fm.personIds && fm.personIds.includes(person.id));
                 const pes = enrollments.filter(e => e.personId === person.id && e.active && (selectedSemesterId === "all" || e.semesterId === selectedSemesterId));
                 return (
@@ -1591,11 +1871,14 @@ export default function App() {
         const progEnrolls = enrollments.filter(e => e.personId === p.id && e.active && (selectedSemesterId === "all" || e.semesterId === selectedSemesterId) && (!mailingProgramFilter || e.program === mailingProgramFilter) && (!mailingTeacherFilter || e.teacherId === mailingTeacherFilter));
         if (!progEnrolls.length) return;
         const progLabels = progEnrolls.map(e => PROGRAMS[e.program]).join(", ");
-        if (p.email) emailMap[p.email] = emailMap[p.email] || { name: `${p.firstName} ${p.lastName}`, role: "Student", programs: progLabels };
-        if (p.parent1Email) emailMap[p.parent1Email] = emailMap[p.parent1Email] || { name: ([p.parent1First, p.parent1Last].filter(Boolean).join(" ")) || `${p.firstName} Parent`, role: "Parent", programs: progLabels };
-        if (p.parent2Email) emailMap[p.parent2Email] = emailMap[p.parent2Email] || { name: ([p.parent2First, p.parent2Last].filter(Boolean).join(" ")) || `${p.firstName} Parent 2`, role: "Parent", programs: progLabels };
+        if (p.email) emailMap[p.email] = emailMap[p.email] || { name: `${p.firstName} ${p.lastName}`, role: "Student", programs: progLabels, modified: p.updatedAt || p.createdAt || "" };
+        if (p.parent1Email) emailMap[p.parent1Email] = emailMap[p.parent1Email] || { name: ([p.parent1First, p.parent1Last].filter(Boolean).join(" ")) || `${p.firstName} Parent`, role: "Parent", programs: progLabels, modified: p.updatedAt || p.createdAt || "" };
+        if (p.parent2Email) emailMap[p.parent2Email] = emailMap[p.parent2Email] || { name: ([p.parent2First, p.parent2Last].filter(Boolean).join(" ")) || `${p.firstName} Parent 2`, role: "Parent", programs: progLabels, modified: p.updatedAt || p.createdAt || "" };
       });
-      const entries = Object.entries(emailMap); const allEmails = entries.map(e => e[0]).join(", ");
+      const mq = mailingSearch.trim().toLowerCase();
+      const entries = sortList(Object.entries(emailMap).filter(e => !mq || e[0].toLowerCase().includes(mq) || (e[1].name || "").toLowerCase().includes(mq)), mailingSort, e => e[1].name || e[0], e => e[1].modified);
+      const invalidEntries = entries.filter(e => !validEmail(e[0]));
+      const allEmails = entries.filter(e => validEmail(e[0])).map(e => e[0]).join(", ");
       return (
         <div className="fade" style={{ padding: pad }}>
           <h1 style={{ fontSize: isMobile ? 20 : 24, fontWeight: 700, marginBottom: 4 }}>Mailing List</h1>
@@ -1607,9 +1890,14 @@ export default function App() {
               {PROGRAM_KEYS.map(pk => <div key={pk} className={`ptab ${pk}${mailingProgramFilter === pk ? " on" : ""}`} onClick={() => { setMailingProgramFilter(pk); setMailingTeacherFilter(""); }}>{isMobile ? pk.charAt(0).toUpperCase() + pk.slice(1) : PROGRAMS[pk]}</div>)}
             </div>
             <div className="fg"><label>Teacher</label><select value={mailingTeacherFilter} onChange={e => setMailingTeacherFilter(e.target.value)}><option value="">All teachers</option>{mailingTeacherOptions.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}</select></div>
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", marginTop: 12 }}>
+              <input value={mailingSearch} onChange={e => setMailingSearch(e.target.value)} placeholder="Search name or email..." style={{ flex: "1 1 200px", padding: "8px 12px", border: "1.5px solid #ddd", borderRadius: 8, fontSize: 13 }} />
+              <SortSelect value={mailingSort} onChange={setMailingSort} />
+            </div>
+            {invalidEntries.length > 0 && <div style={{ marginTop: 10, fontSize: 12, color: "var(--red)" }}>{`${invalidEntries.length} invalid ${invalidEntries.length === 1 ? "address is" : "addresses are"} excluded from the copy / BCC list. Fix ${invalidEntries.length === 1 ? "it" : "them"} by editing the student.`}</div>}
           </div>
           {entries.length === 0 ? <div className="card" style={{ textAlign: "center", padding: 40, color: "#ccc" }}>No emails yet.</div>
-            : <div><div className="card" style={{ marginBottom: 14 }}><div className="sec">{mailingProgramFilter ? `${PROGRAMS[mailingProgramFilter]} Emails` : "All Emails"}</div><textarea readOnly value={allEmails} rows={3} onFocus={e => e.target.select()} style={{ width: "100%", padding: "10px 12px", border: "1.5px solid #ddd", borderRadius: 8, fontSize: 12, fontFamily: "monospace", background: "#fafafa", resize: "none", color: "#1a1a1a" }} /><div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: 8 }}><button className="btn bp" onClick={() => copyMailingEmails(allEmails)} style={{ display: "inline-block", padding: "8px 16px", borderRadius: 6, fontSize: 13 }}>Copy Emails</button><a href={`mailto:?bcc=${encodeURIComponent(allEmails)}`} style={{ display: "inline-block", padding: "8px 16px", background: "var(--g)", color: "#fff", borderRadius: 6, fontSize: 13, fontWeight: 600, textDecoration: "none" }}>Open in Mail App (BCC All)</a>{mailingCopyMsg && <span style={{ fontSize: 12, color: mailingCopyMsg === "Copied" ? "var(--g)" : "var(--red)", fontWeight: 700 }}>{mailingCopyMsg}</span>}</div></div><div className="card" style={{ overflowX: "auto" }}><div className="sec">All Contacts</div><table className="tbl" style={{ minWidth: 320 }}><thead><tr><th>#</th><th>Name</th><th>Email</th><th>Role</th></tr></thead><tbody>{entries.map((entry, i) => { const email = entry[0]; const info = entry[1]; return <tr key={email}><td style={{ color: "#bbb", fontSize: 11 }}>{i + 1}</td><td style={{ fontWeight: 600 }}>{info.name || "-"}</td><td><a href={`mailto:${email}`} style={{ color: "var(--g)", textDecoration: "none", fontSize: 12 }}>{email}</a></td><td><span className="bgry" style={{ fontSize: 10 }}>{info.role}</span></td></tr>; })}</tbody></table></div></div>}
+            : <div><div className="card" style={{ marginBottom: 14 }}><div className="sec">{mailingProgramFilter ? `${PROGRAMS[mailingProgramFilter]} Emails` : "All Emails"}</div><textarea readOnly value={allEmails} rows={3} onFocus={e => e.target.select()} style={{ width: "100%", padding: "10px 12px", border: "1.5px solid #ddd", borderRadius: 8, fontSize: 12, fontFamily: "monospace", background: "#fafafa", resize: "none", color: "#1a1a1a" }} /><div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: 8 }}><button className="btn bp" onClick={() => copyMailingEmails(allEmails)} style={{ display: "inline-block", padding: "8px 16px", borderRadius: 6, fontSize: 13 }}>Copy Emails</button><a href={`mailto:?bcc=${encodeURIComponent(allEmails)}`} style={{ display: "inline-block", padding: "8px 16px", background: "var(--g)", color: "#fff", borderRadius: 6, fontSize: 13, fontWeight: 600, textDecoration: "none" }}>Open in Mail App (BCC All)</a>{mailingCopyMsg && <span style={{ fontSize: 12, color: mailingCopyMsg === "Copied" ? "var(--g)" : "var(--red)", fontWeight: 700 }}>{mailingCopyMsg}</span>}</div></div><div className="card" style={{ overflowX: "auto" }}><div className="sec">All Contacts</div><table className="tbl" style={{ minWidth: 320 }}><thead><tr><th>#</th><th>Name</th><th>Email</th><th>Role</th></tr></thead><tbody>{entries.map((entry, i) => { const email = entry[0]; const info = entry[1]; return <tr key={email}><td style={{ color: "#bbb", fontSize: 11 }}>{i + 1}</td><td style={{ fontWeight: 600 }}>{info.name || "-"}</td><td><a href={`mailto:${email}`} style={{ color: "var(--g)", textDecoration: "none", fontSize: 12 }}>{email}</a>{!validEmail(email) && <span className="brr" style={{ fontSize: 9, marginLeft: 6 }}>Invalid</span>}</td><td><span className="bgry" style={{ fontSize: 10 }}>{info.role}</span></td></tr>; })}</tbody></table></div></div>}
         </div>
       );
     }
@@ -1747,6 +2035,145 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {issueTip && (
+        <div onClick={() => setIssueTip(null)} style={{ position: "fixed", left: Math.max(8, Math.min(issueTip.x + 14, window.innerWidth - 300)), top: Math.max(8, Math.min(issueTip.y + 14, window.innerHeight - (60 + issueTip.issues.length * 20))), width: 280, background: "#fff", border: "1.5px solid #c0392b", borderRadius: 10, boxShadow: "0 8px 28px rgba(0,0,0,.2)", padding: "10px 12px", zIndex: 450, pointerEvents: isMobile ? "auto" : "none", fontSize: 12 }}>
+          <div style={{ fontWeight: 700, color: "#c0392b", marginBottom: 4 }}>Needs attention</div>
+          {issueTip.issues.map((m, i) => <div key={i} style={{ marginBottom: 2 }}>{`• ${m}`}</div>)}
+          {isMobile && <div style={{ color: "#aaa", marginTop: 6 }}>Tap to close</div>}
+        </div>
+      )}
+
+      {hoverCard && !summaryEnrollmentId && (() => {
+        const enr = enrollmentById.get(hoverCard.id); const person = enr && personById.get(enr.personId); if (!enr || !person) return null;
+        const row = studentListRows.find(r => r.enrollment_id === enr.id);
+        const bal = row ? Number(row.outstanding_balance || 0) : 0;
+        const contact = person.age >= 18 ? [person.phone && fmtPhone(person.phone), person.email].filter(Boolean) : [person.parent1Phone && fmtPhone(person.parent1Phone), person.parent1Email].filter(Boolean);
+        const left = Math.min(hoverCard.x + 16, window.innerWidth - 290); const top = Math.min(hoverCard.y + 16, window.innerHeight - 190);
+        return <div style={{ position: "fixed", left, top, width: 270, background: "#fff", border: "1px solid #e5e0d5", borderRadius: 10, boxShadow: "0 8px 28px rgba(0,0,0,.18)", padding: 12, zIndex: 400, pointerEvents: "none", fontSize: 12 }}>
+          <div style={{ fontWeight: 700, fontSize: 14 }}>{`${person.firstName} ${person.lastName}`}<span style={{ color: "#999", fontWeight: 600, fontSize: 11, marginLeft: 6 }}>{person.studentNum}</span></div>
+          <div style={{ color: "#888", marginBottom: 6 }}>{`${PROGRAMS[enr.program]} · ${getEnrollmentLevelLabel(enr)}${enr.teacherName ? " · " + enr.teacherName : ""}`}</div>
+          <div>{`Age ${person.age || "-"}${person.gender ? " · " + person.gender : ""}`}</div>
+          {contact.map((c, i) => <div key={i} style={{ color: "#666" }}>{c}</div>)}
+          <div style={{ marginTop: 6, fontWeight: 700, color: bal > 0 ? "var(--red)" : "var(--g)" }}>{`${getPaymentTypeLabel(enr.paymentType)} · Balance $${bal.toFixed(2)}`}</div>
+          {enr.financialFlag && <div style={{ color: "var(--red)", fontWeight: 700, marginTop: 4 }}>Financial flag</div>}
+          <div style={{ color: "#aaa", marginTop: 6, fontSize: 11 }}>Click the name for the full summary</div>
+        </div>;
+      })()}
+
+      {summaryEnrollmentId && (() => {
+        const enr = enrollmentById.get(summaryEnrollmentId); const person = enr && personById.get(enr.personId);
+        if (!enr || !person) return null;
+        const row = studentListRows.find(r => r.enrollment_id === enr.id);
+        const sem = semesters.find(x => x.id === enr.semesterId);
+        const waived = enr.paymentType === "waived";
+        const total = roundMoney(enr.semesterTotal || 0); const disc = roundMoney(enr.discountedAmount || 0); const paid = roundMoney(enr.amountPaid || 0);
+        const balance = row ? Number(row.outstanding_balance || 0) : (waived ? 0 : roundMoney(total - disc - paid));
+        const isCurrentSem = sem && sem.is_current;
+        const issues = getDataIssues(person, enr);
+        const contact = getPrimaryContact(person);
+        const ver = getEmailVerification(contact.email);
+        const others = enrollments.filter(x => x.personId === person.id && x.id !== enr.id).sort((a, b) => String((semesters.find(z => z.id === a.semesterId) || {}).start_date || "").localeCompare(String((semesters.find(z => z.id === b.semesterId) || {}).start_date || "")));
+        const targets = getMoveTargets(enr);
+        const moveTeachers = moveForm ? getMoveTeachers(enr, moveForm.semesterId) : [];
+        const preview = moveForm && moveForm.semesterId ? computeMove(enr, moveForm) : null;
+        const lbl = { fontSize: 10.5, fontWeight: 700, color: "#aaa", textTransform: "uppercase", letterSpacing: ".04em", marginBottom: 3 };
+        const kv = (k, v) => v ? <div style={{ marginBottom: 6 }}><div style={lbl}>{k}</div><div style={{ fontSize: 13 }}>{v}</div></div> : null;
+        const addr = person.address && [person.address.street, person.address.city, person.address.province, person.address.postal].filter(Boolean).join(", ");
+        const p1 = [person.parent1First, person.parent1Last].filter(Boolean).join(" "); const p2 = [person.parent2First, person.parent2Last].filter(Boolean).join(" ");
+        const close = () => { setSummaryEnrollmentId(null); setMoveForm(null); };
+        return (
+          <div className="mbg" onClick={close}>
+            <div className="modal fade" onClick={e => e.stopPropagation()} style={{ maxWidth: 560 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10, marginBottom: 12 }}>
+                <div>
+                  <h2 style={{ fontSize: 20, fontWeight: 700 }}>{`${person.firstName} ${person.lastName}`}</h2>
+                  <div style={{ fontSize: 12, color: "#888" }}>{`${person.studentNum || ""} · ${PROGRAMS[enr.program]}${sem ? " · " + sem.label : ""}`}</div>
+                </div>
+                <button className="btn bg bsm" onClick={close}>Close</button>
+              </div>
+              {issues.length > 0 && <div style={{ background: "#fdecea", border: "1px solid #f5c6c0", borderRadius: 10, padding: "8px 12px", marginBottom: 12 }}><div style={{ fontWeight: 700, color: "#c0392b", fontSize: 12, marginBottom: 4 }}>Needs attention</div>{issues.map((m, i) => <div key={i} style={{ fontSize: 12 }}>{`• ${m}`}</div>)}</div>}
+              <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: "4px 16px", marginBottom: 12 }}>
+                {kv("Age / Gender", `${person.age || "-"}${person.gender ? " · " + person.gender : ""}${person.dateOfBirth ? " · DOB " + fmtDob(person.dateOfBirth) : ""}`)}
+                {kv("Level / Teacher", `${getEnrollmentLevelLabel(enr)}${enr.teacherName ? " · " + enr.teacherName : ""}`)}
+                {kv("Phone", person.phone && fmtPhone(person.phone))}
+                {kv("Email", person.email)}
+                {kv("Parent 1", p1 && `${p1}${person.parent1Phone ? " · " + fmtPhone(person.parent1Phone) : ""}${person.parent1Email ? " · " + person.parent1Email : ""}`)}
+                {kv("Parent 2", p2 && `${p2}${person.parent2Phone ? " · " + fmtPhone(person.parent2Phone) : ""}${person.parent2Email ? " · " + person.parent2Email : ""}`)}
+                {kv("Address", addr)}
+                {kv("Notes", person.notes)}
+              </div>
+              <div style={{ background: rowColorFor(enr.paymentType), border: "1px solid #eee", borderRadius: 10, padding: 12, marginBottom: 12 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}><span style={{ fontWeight: 700 }}>{getPaymentTypeLabel(enr.paymentType)}</span><span style={{ fontWeight: 700, color: balance > 0 ? "var(--red)" : "var(--g)" }}>{`Balance $${balance.toFixed(2)}`}</span></div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8, fontSize: 12 }}>
+                  <div><div style={lbl}>Total</div>{`$${total.toFixed(2)}`}</div>
+                  <div><div style={lbl}>Discount</div>{`$${disc.toFixed(2)}`}</div>
+                  <div><div style={lbl}>Paid</div>{`$${paid.toFixed(2)}`}</div>
+                </div>
+              </div>
+              {contact.email && (
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, border: "1px solid #eee", borderRadius: 10, padding: "8px 12px", marginBottom: 12 }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={lbl}>{`${contact.label} email`}</div>
+                    <div style={{ fontSize: 13, wordBreak: "break-all" }}>{contact.email}</div>
+                    <div style={{ fontSize: 11.5, fontWeight: 700, marginTop: 2, color: ver.status === "verified" ? "var(--g)" : ver.status === "failed" ? "var(--red)" : "#888" }}>
+                      {ver.status === "verified" ? `Confirmed ${fmtDate(String(ver.at).slice(0, 10))}` : ver.status === "pending" ? `Confirmation sent ${fmtDate(String(ver.at).slice(0, 10))}, not confirmed yet` : ver.status === "failed" ? `Couldn't send: ${ver.error}` : "Not verified"}
+                    </div>
+                  </div>
+                  {ver.status !== "verified" && validEmail(contact.email) && <button className="btn bo bsm" disabled={sendingVerification} onClick={() => sendVerificationFromSummary(person, contact.email)}>{sendingVerification ? "Sending..." : ver.status === "none" ? "Send verification email" : "Resend"}</button>}
+                </div>
+              )}
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, marginBottom: 12 }}>
+                <input type="checkbox" checked={!!enr.financialFlag} onChange={e => toggleFinancialFlag(enr.id, e.target.checked)} style={{ width: 16, height: 16, accentColor: "#c0392b" }} />
+                <span><strong>Financial flag</strong>{enr.financialFlag && enr.financialFlagBy ? <span style={{ color: "#999" }}>{` — flagged by ${enr.financialFlagBy}${enr.financialFlagAt ? " on " + fmtDate(String(enr.financialFlagAt).slice(0, 10)) : ""}`}</span> : null}</span>
+              </label>
+              <div style={lbl}>Payments</div>
+              {summaryPayments.length === 0 ? <div style={{ fontSize: 12, color: "#aaa", marginBottom: 12 }}>No payments recorded.</div> : (
+                <table className="tbl" style={{ marginBottom: 12 }}><thead><tr><th>Date</th><th>Amount</th><th>Method</th><th>Note</th></tr></thead><tbody>{summaryPayments.map(pm => <tr key={pm.id}><td style={{ fontSize: 12 }}>{fmtDate(pm.payment_date)}</td><td style={{ fontSize: 12 }}>{`$${Number(pm.amount).toFixed(2)}`}</td><td style={{ fontSize: 12 }}>{pm.payment_method || "-"}</td><td style={{ fontSize: 11, color: "#888" }}>{pm.note || ""}</td></tr>)}</tbody></table>
+              )}
+              {others.length > 0 && (<>
+                <div style={lbl}>Other semesters</div>
+                <div style={{ marginBottom: 12 }}>{others.map(o => { const os = semesters.find(z => z.id === o.semesterId); const ob = o.paymentType === "waived" ? 0 : roundMoney((o.semesterTotal || 0) - (o.discountedAmount || 0) - (o.amountPaid || 0)); return <div key={o.id} style={{ display: "flex", justifyContent: "space-between", fontSize: 12, padding: "3px 0", cursor: "pointer" }} onClick={() => { setMoveForm(null); setSummaryEnrollmentId(o.id); }}><span>{`${os ? os.label : "Unassigned"} · ${PROGRAMS[o.program]}`}</span><span style={{ color: ob > 0 ? "var(--red)" : "#888" }}>{`${getPaymentTypeLabel(o.paymentType)} · $${ob.toFixed(2)}`}</span></div>; })}</div>
+              </>)}
+
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: moveForm ? 12 : 0 }}>
+                <button className="btn bg bsm" onClick={() => { close(); openEditEnrollment(enr); }}>Edit</button>
+                {balance > 0 && isCurrentSem && !waived && <button className="btn bgold bsm" onClick={() => { close(); setPaymentSearchMode("individual"); setSelectedPaymentTarget({ type: "individual", enrollmentId: enr.id, personId: enr.personId, name: `${person.firstName} ${person.lastName}`, balance }); setView("payments"); }}>Record Payment</button>}
+                {!moveForm && <button className="btn bo bsm" onClick={() => setMoveForm({ semesterId: "", teacherId: "", discount: String(enr.discountedAmount || 0) })} disabled={targets.length === 0} title={targets.length === 0 ? "This student is already enrolled in every semester" : ""}>Change semester</button>}
+              </div>
+
+              {moveForm && (
+                <div style={{ border: "1.5px solid #e5e0d5", borderRadius: 10, padding: 12, background: "#fbfaf6" }}>
+                  <div style={{ fontWeight: 700, marginBottom: 8 }}>Move this enrollment to another semester</div>
+                  <div className="fg" style={{ marginBottom: 10 }}><label>New semester</label>
+                    <select value={moveForm.semesterId} onChange={e => { const v = e.target.value; const ts = getMoveTeachers(enr, v); const same = ts.find(t => t.name === enr.teacherName) || (ts.length === 1 ? ts[0] : null); setMoveForm(f => ({ ...f, semesterId: v, teacherId: same ? same.id : "" })); }}>
+                      <option value="">Select semester...</option>{targets.map(t => <option key={t.id} value={t.id}>{t.label}</option>)}
+                    </select></div>
+                  {moveForm.semesterId && (<>
+                    <div className="fg" style={{ marginBottom: 10 }}><label>Teacher in that semester</label>
+                      {moveTeachers.length === 0 ? <div style={{ fontSize: 12, color: "var(--red)" }}>No matching teacher is set up for that semester yet. Add one in Settings, under Semester Management, first.</div> : (
+                        <select value={moveForm.teacherId} onChange={e => setMoveForm(f => ({ ...f, teacherId: e.target.value }))}><option value="">Select teacher...</option>{moveTeachers.map(t => <option key={t.id} value={t.id}>{enr.program === "juniors" ? t.name : `${t.name} ($${Number(t.monthlyRate || 0).toFixed(2)})`}</option>)}</select>)}</div>
+                    {!waived && <div className="fg" style={{ marginBottom: 10 }}><label>Discount ($)</label><MoneyInput value={moveForm.discount} onChange={v => setMoveForm(f => ({ ...f, discount: v }))} /></div>}
+                    {preview && preview.teacher && (
+                      <div style={{ fontSize: 12, background: "#fff", border: "1px solid #eee", borderRadius: 8, padding: 10, marginBottom: 10 }}>
+                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}>
+                          <span>{`Was: $${total.toFixed(2)} total`}</span><span>{`Now: $${preview.total.toFixed(2)} total`}</span>
+                          <span>{`Discount: $${preview.discount.toFixed(2)}`}</span><span>{`Already paid: $${preview.paid.toFixed(2)}`}</span>
+                        </div>
+                        <div style={{ marginTop: 6, fontWeight: 700, color: preview.balance > 0 ? "var(--red)" : "var(--g)" }}>{`New balance: $${preview.balance.toFixed(2)}`}{preview.newType !== enr.paymentType ? ` · status becomes ${getPaymentTypeLabel(preview.newType)}` : ""}</div>
+                      </div>
+                    )}
+                  </>)}
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button className="btn bp bsm" onClick={() => applyMove(enr)} disabled={saving || !moveForm.semesterId || !moveForm.teacherId}>{saving ? "Moving..." : "Move enrollment"}</button>
+                    <button className="btn bg bsm" onClick={() => setMoveForm(null)}>Cancel</button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {holdError && (
         <div className="mbg" onClick={() => {}}>
