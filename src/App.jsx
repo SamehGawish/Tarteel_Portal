@@ -295,6 +295,24 @@ function IssueBadge({ issues, onShow, onHide }) {
     </span>
   );
 }
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const EXCEPTION_REASONS = ["Eid al-Fitr", "Eid al-Adha", "Winter break", "Spring break", "Statutory holiday", "Masjid event", "Weather closure"];
+const trimTime = t => (t ? String(t).slice(0, 5) : "");
+function fmtTime(t) { const v = trimTime(t); if (!v) return ""; const [h, m] = v.split(":").map(Number); return `${((h + 11) % 12) + 1}:${String(m).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`; }
+// Class days of one halaqa across its semester: every meeting weekday between the semester's start and end dates,
+// minus any exception that covers that date (school-wide, or aimed at this halaqa's program).
+function getHalaqaSessions(halaqa, semester, exceptions) {
+  const out = { dates: [], skipped: [] };
+  if (!halaqa || !semester || !semester.start_date || !semester.end_date) return out;
+  const startMs = Date.parse(semester.start_date + "T12:00:00Z"), endMs = Date.parse(semester.end_date + "T12:00:00Z");
+  for (let ms = startMs; ms <= endMs; ms += 86400000) {
+    const d = new Date(ms); const iso = d.toISOString().slice(0, 10);
+    if (!(halaqa.days || []).includes(d.getUTCDay())) continue;
+    const ex = (exceptions || []).find(x => (!x.program || x.program === halaqa.program) && x.start_date <= iso && iso <= x.end_date);
+    if (ex) out.skipped.push({ date: iso, reason: ex.reason }); else out.dates.push(iso);
+  }
+  return out;
+}
 function getLateInfo(semester, onDate) {
   if (!semester || !semester.start_date || !semester.end_date || !onDate) return null;
   const day = d => Math.floor(Date.parse(String(d).slice(0, 10) + "T12:00:00Z") / 86400000);
@@ -545,6 +563,12 @@ export default function App() {
   const [summaryPayments, setSummaryPayments] = useState([]);
   const [moveForm, setMoveForm] = useState(null);
   const [hoverCard, setHoverCard] = useState(null);
+  const [halaqas, setHalaqas] = useState([]);
+  const [halaqaExceptions, setHalaqaExceptions] = useState([]);
+  const [scheduleProgram, setScheduleProgram] = useState("juniors");
+  const [halaqaForm, setHalaqaForm] = useState(null);
+  const [exceptionForm, setExceptionForm] = useState({ startDate: "", endDate: "", program: "", reason: "" });
+  const [showSessionsFor, setShowSessionsFor] = useState(null);
   const [followSearch, setFollowSearch] = useState(""); const [followSort, setFollowSort] = useState("due_asc");
   const [familySearch, setFamilySearch] = useState(""); const [familySort, setFamilySort] = useState("name_asc");
   const [lookupSort, setLookupSort] = useState("name_asc");
@@ -632,6 +656,7 @@ export default function App() {
   useEffect(() => {
     if (!session) return;
     reloadVerifications();
+    reloadSchedule();
   }, [session]);
 
   useEffect(() => {
@@ -1167,6 +1192,57 @@ export default function App() {
     setSaving(false);
   }
 
+  async function reloadSchedule() {
+    const [{ data: h, error: he }, { data: x, error: xe }] = await Promise.all([supabase.from("halaqas").select("*").order("created_at", { ascending: true }), supabase.from("halaqa_exceptions").select("*").order("start_date", { ascending: true })]);
+    if (!he) setHalaqas(h || []);
+    if (!xe) setHalaqaExceptions(x || []);
+  }
+  function openHalaqaForm(h) {
+    setHalaqaForm(h
+      ? { id: h.id, name: h.name, days: h.days || [], startTime: trimTime(h.start_time), endTime: trimTime(h.end_time), room: h.room || "", notes: h.notes || "" }
+      : { id: null, name: halaqas.some(x => x.semester_id === semesterFormOpen && x.program === scheduleProgram) ? "" : "Main", days: [], startTime: "", endTime: "", room: "", notes: "" });
+  }
+  async function saveHalaqa() {
+    const hf = halaqaForm; if (!hf || !semesterFormOpen || semesterFormOpen === "new") return;
+    if (!hf.name.trim()) { alert("Give this halaqa a name (e.g. Main, Level 1-2, Evening)."); return; }
+    if (!hf.days.length) { alert("Pick at least one meeting day."); return; }
+    if (!hf.startTime || !hf.endTime) { alert("Start and end time are both required."); return; }
+    if (hf.endTime <= hf.startTime) { alert("End time must be after the start time."); return; }
+    setSaving(true);
+    try {
+      const row = { id: hf.id || uid(), semester_id: semesterFormOpen, program: scheduleProgram, name: hf.name.trim(), days: [...hf.days].sort((a, b) => a - b), start_time: hf.startTime, end_time: hf.endTime, room: hf.room.trim() || null, notes: hf.notes.trim() || null };
+      const { error } = await supabase.from("halaqas").upsert(row);
+      if (error) throw error;
+      await reloadSchedule(); setHalaqaForm(null);
+    } catch (err) { alert("Couldn't save the halaqa: " + (/duplicate key/i.test(err.message || "") ? "this program already has a halaqa with that name in this semester." : (err.message || JSON.stringify(err)))); }
+    setSaving(false);
+  }
+  async function deleteHalaqa(id) {
+    if (!window.confirm("Delete this halaqa schedule?")) return;
+    const { error } = await supabase.from("halaqas").delete().eq("id", id);
+    if (error) { alert("Couldn't delete: " + error.message); return; }
+    await reloadSchedule();
+  }
+  async function saveException() {
+    const sem = semesters.find(x => x.id === semesterFormOpen); const xf = exceptionForm; if (!sem) return;
+    const end = xf.endDate || xf.startDate;
+    if (!xf.startDate) { alert("Pick the date (or the first date of the break)."); return; }
+    if (!xf.reason.trim()) { alert("Enter a reason (e.g. Eid al-Fitr, Winter break)."); return; }
+    if (end < xf.startDate) { alert("The last date can't be before the first date."); return; }
+    if (xf.startDate < sem.start_date || end > sem.end_date) { alert(`Dates must fall inside the semester (${fmtDate(sem.start_date)} to ${fmtDate(sem.end_date)}).`); return; }
+    setSaving(true);
+    try {
+      const { error } = await supabase.from("halaqa_exceptions").insert({ id: uid(), semester_id: sem.id, program: xf.program || null, start_date: xf.startDate, end_date: end, reason: xf.reason.trim(), created_by: (session && session.user && session.user.email) || null });
+      if (error) throw error;
+      await reloadSchedule(); setExceptionForm({ startDate: "", endDate: "", program: "", reason: "" });
+    } catch (err) { alert("Couldn't save the date: " + (err.message || JSON.stringify(err))); }
+    setSaving(false);
+  }
+  async function deleteException(id) {
+    const { error } = await supabase.from("halaqa_exceptions").delete().eq("id", id);
+    if (error) { alert("Couldn't delete: " + error.message); return; }
+    await reloadSchedule();
+  }
   async function recalcDiscounts(enrollmentId) {
     const { data, error } = await supabase.rpc("recalc_discounts", { p_enrollment_id: enrollmentId });
     if (error) throw error;
@@ -2100,6 +2176,80 @@ export default function App() {
                       {teacherForm.program !== "juniors" && <div className="fg" style={{ marginBottom: 10 }}><label>{isFixedAdultPriceProgram(teacherForm.program) ? "Fixed Fee ($) *" : "Monthly Rate ($) *"}</label><input type="number" value={teacherForm.monthlyRate} onChange={e => setTeacherForm(p => ({ ...p, monthlyRate: e.target.value }))} placeholder={isFixedAdultPriceProgram(teacherForm.program) ? "e.g. 250" : "e.g. 50 or 100"} /></div>}
                       {teacherMsg && <div style={{ fontSize: 12, color: "var(--g)", marginBottom: 8, fontWeight: 600 }}>{teacherMsg}</div>}
                       <div style={{ display: "flex", gap: 7 }}><button className="btn bp bsm" onClick={saveTeacher}>{editingTeacherId ? "Save" : "Add Teacher"}</button>{editingTeacherId && <button className="btn bg bsm" onClick={() => { setTeacherForm(p => ({ ...p, name: "", levels: [], monthlyRate: "" })); setEditingTeacherId(null); setTeacherMsg(""); }}>Cancel</button>}</div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {semesterFormOpen !== "new" && (() => {
+              const sem = semesters.find(x => x.id === semesterFormOpen); if (!sem) return null;
+              const retired = !!(sem.end_date && sem.end_date < new Date().toISOString().slice(0, 10));
+              const exs = halaqaExceptions.filter(x => x.semester_id === sem.id);
+              const progHalaqas = halaqas.filter(h => h.semester_id === sem.id && h.program === scheduleProgram);
+              const inputStyle = { padding: "8px 10px", border: "1.5px solid #ddd", borderRadius: 8, fontSize: 13, fontFamily: "inherit" };
+              return (
+                <div style={{ marginBottom: 18 }}>
+                  <div className="sec" style={{ marginBottom: 8 }}>{`Schedule${retired ? " (Archived)" : ""}`}</div>
+                  {retired && <div style={{ fontSize: 12, color: "#aaa", background: "#f8f6f1", padding: "8px 10px", borderRadius: 8, marginBottom: 10 }}>This semester has ended, so its schedule is archived and can no longer be edited.</div>}
+                  <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
+                    {PROGRAM_KEYS.map(pk => <div key={pk} className={`ptab ${pk}${scheduleProgram === pk ? " on" : ""}`} onClick={() => { setScheduleProgram(pk); setHalaqaForm(null); }}>{PROGRAMS[pk]}</div>)}
+                  </div>
+                  {progHalaqas.length === 0 && <div style={{ color: "#ccc", fontSize: 13, marginBottom: 10 }}>No halaqa schedule yet for this program.</div>}
+                  {progHalaqas.map(h => {
+                    const sessions = getHalaqaSessions(h, sem, exs);
+                    return (
+                      <div key={h.id} style={{ border: "1px solid #eee", borderRadius: 10, padding: 10, marginBottom: 8 }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "flex-start" }}>
+                          <div>
+                            <div style={{ fontWeight: 700, fontSize: 13 }}>{h.name}</div>
+                            <div style={{ fontSize: 12, color: "#666" }}>{`${(h.days || []).map(d => WEEKDAYS[d]).join(", ")} · ${fmtTime(h.start_time)} to ${fmtTime(h.end_time)}${h.room ? " · " + h.room : ""}`}</div>
+                            <div style={{ fontSize: 12, color: "#888", marginTop: 2 }}>{`${sessions.dates.length} class days${sessions.skipped.length ? `, ${sessions.skipped.length} skipped` : ""}`} <button type="button" onClick={() => setShowSessionsFor(showSessionsFor === h.id ? null : h.id)} style={{ border: "none", background: "none", color: "var(--g)", fontWeight: 700, cursor: "pointer", fontSize: 12, padding: 0 }}>{showSessionsFor === h.id ? "Hide dates" : "Show dates"}</button></div>
+                          </div>
+                          {!retired && <div style={{ display: "flex", gap: 4 }}><button className="btn bg bxs" onClick={() => openHalaqaForm(h)}>Edit</button><button className="btn bd bxs" onClick={() => deleteHalaqa(h.id)}>Del</button></div>}
+                        </div>
+                        {showSessionsFor === h.id && (
+                          <div style={{ marginTop: 8, fontSize: 11.5, color: "#555", display: "flex", flexWrap: "wrap", gap: 4 }}>
+                            {[...sessions.dates.map(d => ({ date: d })), ...sessions.skipped].sort((a, b) => a.date.localeCompare(b.date)).map(x => <span key={x.date} title={x.reason || ""} style={{ padding: "2px 6px", borderRadius: 4, background: x.reason ? "#fdecea" : "#f0faf4", color: x.reason ? "#c0392b" : "#1a6b3a", textDecoration: x.reason ? "line-through" : "none" }}>{fmtDate(x.date)}</span>)}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {!retired && !halaqaForm && <button className="btn bo bsm" style={{ marginBottom: 12 }} onClick={() => openHalaqaForm(null)}>{`+ Add ${PROGRAMS[scheduleProgram]} halaqa`}</button>}
+                  {!retired && halaqaForm && (
+                    <div style={{ background: "#f8f6f1", borderRadius: 10, padding: 12, marginBottom: 12 }}>
+                      <div style={{ fontWeight: 700, fontSize: 12, marginBottom: 8 }}>{halaqaForm.id ? "Edit Halaqa" : "Add Halaqa"}</div>
+                      <div className="fg" style={{ marginBottom: 10 }}><label>Name *</label><input value={halaqaForm.name} onChange={e => setHalaqaForm(p => ({ ...p, name: e.target.value }))} placeholder="e.g. Main, Level 1-2, Evening" /></div>
+                      <div style={{ fontSize: 11, fontWeight: 700, color: "#888", textTransform: "uppercase", marginBottom: 7 }}>Meeting days *</div>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>{WEEKDAYS.map((w, i) => <div key={w} className={`ropt${halaqaForm.days.includes(i) ? " on" : ""}`} onClick={() => setHalaqaForm(p => ({ ...p, days: p.days.includes(i) ? p.days.filter(d => d !== i) : [...p.days, i] }))}>{w}</div>)}</div>
+                      <div className="r2" style={{ marginBottom: 10 }}>
+                        <div className="fg"><label>From *</label><input type="time" value={halaqaForm.startTime} onChange={e => setHalaqaForm(p => ({ ...p, startTime: e.target.value }))} /></div>
+                        <div className="fg"><label>To *</label><input type="time" value={halaqaForm.endTime} onChange={e => setHalaqaForm(p => ({ ...p, endTime: e.target.value }))} /></div>
+                      </div>
+                      <div className="fg" style={{ marginBottom: 10 }}><label>Room (optional)</label><input value={halaqaForm.room} onChange={e => setHalaqaForm(p => ({ ...p, room: e.target.value }))} placeholder="e.g. Main hall" /></div>
+                      <div style={{ display: "flex", gap: 7 }}><button className="btn bp bsm" onClick={saveHalaqa} disabled={saving}>Save halaqa</button><button className="btn bg bsm" onClick={() => setHalaqaForm(null)}>Cancel</button></div>
+                    </div>
+                  )}
+
+                  <div style={{ fontWeight: 700, fontSize: 12, margin: "14px 0 6px" }}>Exception dates (no class)</div>
+                  {exs.length === 0 ? <div style={{ color: "#ccc", fontSize: 13, marginBottom: 10 }}>None yet. Add Eid, holidays and breaks here.</div> : (
+                    <table className="tbl" style={{ marginBottom: 10 }}>
+                      <thead><tr><th>Dates</th><th>Reason</th><th>Applies to</th>{!retired && <th></th>}</tr></thead>
+                      <tbody>{exs.map(x => <tr key={x.id}><td style={{ fontSize: 12 }}>{x.start_date === x.end_date ? fmtDate(x.start_date) : `${fmtDate(x.start_date)} to ${fmtDate(x.end_date)}`}</td><td style={{ fontSize: 12, fontWeight: 600 }}>{x.reason}</td><td style={{ fontSize: 12 }}>{x.program ? PROGRAMS[x.program] : "All programs"}</td>{!retired && <td><button className="btn bd bxs" onClick={() => deleteException(x.id)}>Del</button></td>}</tr>)}</tbody>
+                    </table>
+                  )}
+                  {!retired && (
+                    <div style={{ background: "#f8f6f1", borderRadius: 10, padding: 12 }}>
+                      <div className="r2" style={{ marginBottom: 10 }}>
+                        <div className="fg"><label>First date *</label><input type="date" min={sem.start_date} max={sem.end_date} value={exceptionForm.startDate} onChange={e => setExceptionForm(p => ({ ...p, startDate: e.target.value }))} /></div>
+                        <div className="fg"><label>Last date (for a break)</label><input type="date" min={exceptionForm.startDate || sem.start_date} max={sem.end_date} value={exceptionForm.endDate} onChange={e => setExceptionForm(p => ({ ...p, endDate: e.target.value }))} /></div>
+                      </div>
+                      <div className="r2" style={{ marginBottom: 10 }}>
+                        <div className="fg"><label>Reason *</label><input list="exception-reasons" value={exceptionForm.reason} onChange={e => setExceptionForm(p => ({ ...p, reason: e.target.value }))} placeholder="e.g. Eid al-Fitr" /><datalist id="exception-reasons">{EXCEPTION_REASONS.map(r => <option key={r} value={r} />)}</datalist></div>
+                        <div className="fg"><label>Applies to</label><select value={exceptionForm.program} onChange={e => setExceptionForm(p => ({ ...p, program: e.target.value }))}><option value="">All programs</option>{PROGRAM_KEYS.map(pk => <option key={pk} value={pk}>{PROGRAMS[pk]}</option>)}</select></div>
+                      </div>
+                      <button className="btn bp bsm" onClick={saveException} disabled={saving}>Add date</button>
                     </div>
                   )}
                 </div>
